@@ -1,6 +1,6 @@
 {
   "name": "thinkboard",
-  "version": "1.0.0-rc.1",
+  "version": "1.0.0-rc.2",
   "private": true,
   "description": "Turn a ThinkPad X230 running Linux into a Bluetooth LE keyboard and TrackPoint mouse for your Mac.",
   "repository": {

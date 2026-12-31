@@ -1,7 +1,6 @@
 [Unit]
 Description=ThinkBoard Bluetooth keyboard and TrackPoint for ThinkPad X230
-StartLimitIntervalSec=120
-StartLimitBurst=6
+StartLimitIntervalSec=0
 
 [Service]
 Type=dbus

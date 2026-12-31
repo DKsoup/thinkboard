@@ -6,6 +6,7 @@ maps U+F000 + slot directly, so the console Unicode map never needs changing.
 """
 import ctypes as ct
 import fcntl
+import hashlib
 import struct
 from contextlib import ExitStack
 
@@ -97,8 +98,21 @@ def _rasterize(chars, width, height):
         return result
 
 
+def recover_font(fd, snapshot):
+    record = snapshot.data["font"]
+    width, height, count, data = _font(fd, GET)
+    if ([width, height, count] == record["size"]
+            and hashlib.sha256(data).hexdigest() in record["applied"]):
+        original = bytes.fromhex(record["original"])
+        if len(original) != len(data):
+            raise ValueError("invalid font snapshot")
+        _font(fd, SET, width, height, count, original)
+    snapshot.save(font=None)
+
+
 class PanelFont:
-    def __init__(self, fd):
+    def __init__(self, fd, snapshot=None):
+        self.snapshot = snapshot
         self.fd = fd
         self.original = self.current = _font(fd, GET)
         self.slots = _slots(fd, self.original[2])
@@ -124,6 +138,11 @@ class PanelFont:
             mapping[ch] = code
         if _font(self.fd, GET) != self.current:
             raise ValueError("VT font changed externally")
+        if self.snapshot:
+            # A crash may precede or follow SET. Accept either exact font.
+            hashes = [hashlib.sha256(raw).hexdigest() for raw in (self.current[3], data)]
+            self.snapshot.save(font=dict(size=[width, height, count], applied=hashes,
+                                         original=original.hex()))
         self.current = _font(self.fd, SET, width, height, count, data)
         self.mapping = mapping
         return mapping
@@ -132,3 +151,5 @@ class PanelFont:
         if self.current != self.original and _font(self.fd, GET) == self.current:
             self.current = _font(self.fd, SET, *self.original)
             self.mapping.clear()
+        if self.snapshot:
+            self.snapshot.save(font=None)

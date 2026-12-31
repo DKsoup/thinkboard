@@ -8,12 +8,12 @@ ThinkBoard turns your **ThinkPad X230** into a Bluetooth keyboard and mouse for 
 
 The X230 sends standard Bluetooth Low Energy HID reports over its built-in radio. Pair it in your Mac’s Bluetooth settings. No extra driver or app is required on the Mac.
 
-**1.0.0-rc.1** · Arch Linux x86_64 · One receiving computer · [MIT + NO CLAUDE](LICENSE)
+**1.0.0-rc.2** · Arch Linux x86_64 · One receiving computer · [MIT + NO CLAUDE](LICENSE)
 
 [Quick start](#quick-start) · [First pairing](#first-pairing) · [Controls](#controls) · [Dedicated mode](#dedicated-mode) · [Troubleshooting](#troubleshooting) · [Uninstall](#uninstall)
 
 > [!IMPORTANT]
-> [ThinkBoard v1.0.0-rc.1](https://github.com/DKsoup/thinkboard/releases/tag/v1.0.0-rc.1) is a GitHub pre-release. It has not been published to npm. Try it on a spare X230 first. If an earlier service is installed, leave it in place and use only `thinkboard status` and `thinkboard doctor`. The CLI does not migrate existing installations.
+> **v1.0.0-rc.2** is a local release candidate. It has not been published to GitHub Releases or npm. [RC.1 on GitHub](https://github.com/DKsoup/thinkboard/releases/tag/v1.0.0-rc.1) is the previous build. Test on a spare X230 first. For a CLI-managed RC.1 installation, see [Update](#update). If you have a legacy service, leave it in place and use only `thinkboard status` and `thinkboard doctor`.
 
 ## Quick start
 
@@ -40,28 +40,26 @@ sudo pacman -S --needed git nodejs npm python python-gobject bluez bluez-utils
 
 ### 2. Install the CLI
 
-Download the [CLI package](https://github.com/DKsoup/thinkboard/releases/download/v1.0.0-rc.1/thinkboard-1.0.0-rc.1.tgz) and [SHA-256 checksum](https://github.com/DKsoup/thinkboard/releases/download/v1.0.0-rc.1/thinkboard-1.0.0-rc.1.tgz.sha256) to the same directory. Open that directory and skip the build step. To build the same version from source, run these commands instead.
+Place the supplied `thinkboard-1.0.0-rc.2.tgz` and `thinkboard-1.0.0-rc.2.tgz.sha256` together. Open that directory and skip the build step. If you have the source ZIP, extract it and run the following commands from the directory containing `package.json`.
 
 ```sh
-git clone --branch v1.0.0-rc.1 --depth 1 https://github.com/DKsoup/thinkboard.git
-cd thinkboard
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm run bundle
 cd dist
 ```
 
-Run `sha256sum -c thinkboard-1.0.0-rc.1.tgz.sha256` in the package directory. Continue only if it prints `OK`.
+Run `sha256sum -c thinkboard-1.0.0-rc.2.tgz.sha256` in the package directory. Continue only if it prints `OK`.
 
 Run the following commands as your regular user. This installs the CLI from the local archive without starting or stopping the keyboard and mouse service.
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
-npm install --global --prefix "$HOME/.local" --offline --ignore-scripts --no-audit --no-fund ./thinkboard-1.0.0-rc.1.tgz
+npm install --global --prefix "$HOME/.local" --offline --ignore-scripts --no-audit --no-fund ./thinkboard-1.0.0-rc.2.tgz
 thinkboard --version
 thinkboard doctor
 ```
 
-The version should be `1.0.0-rc.1`. The `doctor` command checks Bluetooth, input devices, system dependencies, and conflicts with older installations. If a new terminal can’t find the command, use `"$HOME/.local/bin/thinkboard"` directly or add the `export PATH` line to your shell configuration.
+The version should be `1.0.0-rc.2`. The `doctor` command checks Bluetooth, input devices, system dependencies, and conflicts with older installations. If a new terminal can’t find the command, use `"$HOME/.local/bin/thinkboard"` directly or add the `export PATH` line to your shell configuration.
 
 ### 3. Preview and enable the service
 
@@ -89,7 +87,7 @@ On first startup, look for service state `active` and mode `normal`. The keyboar
 ## First pairing
 
 1. **On the Mac**, open **System Settings → Bluetooth** and leave the device list open.
-2. **On the X230**, double-press <kbd>ThinkVantage</kbd> to open a pairing window of up to 120 seconds.
+2. **On the X230**, double-press <kbd>ThinkVantage</kbd>. Once the pairing agent is ready, ThinkBoard advertises and opens a window of up to 120 seconds. If registration fails, it cancels pairing and returns to the previous working connection or to normal mode.
 3. **On the Mac**, select **ThinkPad X230** and connect. Pairing uses Bluetooth Just Works. Choose a trusted location to reduce the risk of another device requesting pairing first.
 4. The X230 enters Bluetooth mode after pairing. Once both the keyboard and mouse are ready, type a line in a blank document on the Mac and move the TrackPoint.
 5. Press <kbd>ThinkVantage</kbd> once to return control to the X230. Next time, press it once to switch back to the paired Mac.
@@ -118,7 +116,7 @@ To opt in for a service, set `Environment=THINKBOARD_ZH_BETA=1` in the `[Service
 For Chinese on tty2, install Pango and a Chinese font such as Noto Sans CJK (Arch packages `pango` and `noto-fonts-cjk`). The display temporarily adds glyphs to tty2, keeps the original grid and restores the font on normal exit. If the console or fonts cannot display Chinese, the panel falls back to English. Desktop notifications follow the keyboard service’s Beta and language settings.
 
 > [!CAUTION]
-> With `--dedicated` enabled, entering Bluetooth or pairing mode can log you out of the desktop. If the desktop is still running after three seconds, the service may force the graphical session to stop and end the tty1 session. **Save your work first. Returning to normal mode cannot restore unsaved changes.**
+> **Save your work first.** The `--dedicated` option allows desktop logout. The status display can appear during pairing. Logout starts only once tty2 is in front and the receiver is ready for both keyboard and mouse input. A failed console switch or a lost panel returns control locally. If the desktop is still running after three seconds and those conditions still hold, the service may force the graphical session to stop and end the tty1 session. Returning to normal mode cannot restore unsaved changes.
 
 You can select any combination of the three options. This command only previews the changes.
 
@@ -132,7 +130,9 @@ thinkboard setup --dry-run --dedicated --boot --one-seat
 | `--boot` | Enables systemd lingering for your account so the user service can start before login. The service still starts in normal mode. |
 | `--one-seat` | Disables WirePlumber’s Bluetooth seat monitoring and BLE MIDI for your account. This affects other Bluetooth uses and takes effect at the next login. |
 
-To apply the changes, remove `--dry-run` and keep only the options you want. To change the profile, adapter, or receiving computer later, return to normal mode, run `thinkboard uninstall`, then run setup with your new options. You can keep the npm CLI installed.
+To apply the changes, remove `--dry-run` and keep only the options you want. To change the profile, adapter or an explicit `--host`, return to normal mode, run `thinkboard uninstall`, then run setup with the new options. You can keep the npm CLI installed.
+
+Dedicated mode mutes audio only after saving the original output’s mute state. If PipeWire is unavailable or the output changes, the service keeps that record and retries when the original output is the default again. The display shows only the selected adapter. The Bluetooth battery reading comes from the internal battery and is unavailable if the battery cannot be read.
 
 ## Troubleshooting
 
@@ -144,7 +144,19 @@ Press <kbd>ThinkVantage</kbd> once. If the button doesn’t respond, use a spare
 thinkboard stop
 ```
 
-If the CLI is unavailable, use `systemctl --user stop thinkboard.service`. When you’re ready, run `thinkboard start` and check the mode with `thinkboard status`.
+If a transaction is pending or the installation record is damaged, `thinkboard stop` still stops a verified managed unit and preserves the recovery records. If the CLI is unavailable or cannot verify ownership, first inspect `systemctl --user cat thinkboard.service`. Once you confirm the unit belongs to ThinkBoard, use `systemctl --user stop thinkboard.service`. To resume, run `thinkboard start` and check `thinkboard status`.
+
+### Replace an automatically remembered receiver
+
+A disconnect or a lost bond never authorizes a different computer. Return to normal mode and disconnect the old computer. If it was lost, remove its bond in the X230’s Bluetooth settings. Then run these commands.
+
+```sh
+thinkboard stop
+thinkboard forget-host
+thinkboard start
+```
+
+This clears only the selected adapter’s automatic receiver. It keeps Bluetooth bonds and refuses to change an explicit `--host` selection. Double-press the mode key to pair again.
 
 ### My Mac shows a connection, but the keyboard and mouse don’t respond
 
@@ -161,7 +173,7 @@ Return to normal mode and run `thinkboard recover`. If the CLI finds manually ed
 
 ## Update
 
-Switch back to normal mode. Repeat the npm installation command with the new archive filename, then run `thinkboard setup --dry-run` and `thinkboard setup`. If the managed files and configuration are unchanged, the CLI skips reinstallation and leaves the service running.
+Switch back to normal mode and save your work. Install the new CLI archive as above, then run `thinkboard setup --dry-run` and `thinkboard setup`. With unchanged files and settings, the CLI checks the managed system files and skips reinstallation and restart. An upgrade updates the input service and refreshes a running dedicated panel. Check the installed service version and mode with `thinkboard status`.
 
 ## Uninstall
 

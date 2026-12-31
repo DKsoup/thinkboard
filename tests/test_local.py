@@ -69,6 +69,11 @@ def keyboard(value=""):
     kbd.devices[HOST] = dict(Connected=True, ServicesResolved=True, Bonded=True)
     kbd.links.add(HOST)
     kbd.send_report = lambda path, report: sent.append((path, bytes(report)))
+    def ready_agent():
+        kbd.agent_registered_now = kbd.mode == mod.PAIRING
+        if kbd.agent_registered_now:
+            kbd.begin_pairing()
+    kbd.sync_agent = ready_agent
     kbd.leave_gui = False
     kbd.local_fn = False
 
@@ -179,7 +184,9 @@ def test_subscribe():
     check("unsubscribed: nothing is notified", sorted(kbd.notified), [])
     check("unsubscribed: held keys forgotten", kbd.held, [])
     check("unsubscribed: reported buttons forgotten", kbd.trackpoint.reported, 0)
-    check("unsubscribed: the physical buttons stay", kbd.trackpoint.buttons, 1)
+    check("unsubscribed: stale physical state cleared", kbd.trackpoint.buttons, 0)
+    check("unsubscribed: neutral on remaining channel", sent, [(kbd.mouse_path, bytes(8))])
+    sent.clear()
     kbd.start_notify(None, None, kbd.keyboard_path, None, Reply())
     kbd.start_notify(None, None, kbd.mouse_path, None, Reply())
     check("subscribed: one all-clear per report", sent,
@@ -232,6 +239,9 @@ def test_report_map():
         elif kind == 0 and tag in (8, 9):       # input or output report
             key = (g["id"], "input" if tag == 8 else "output")
             sizes[key] = sizes.get(key, 0) + g["size"] * g["count"]      # in bits
+    check("exact report widths", [sizes[(r, direction)] for r, direction in (
+        (mod.KEYBOARD_REPORT_ID, "input"), (mod.MOUSE_REPORT_ID, "input"),
+        (mod.KEYBOARD_REPORT_ID, "output"))], [64, 64, 8])
     whole_bytes = lambda key: (sizes[key] + 7) // 8
     check("report map: mouse input is as long as the reports sent",
           whole_bytes((mod.MOUSE_REPORT_ID, "input")), len(mod.mouse_report(0, 0, 0)))
@@ -618,6 +628,7 @@ def test_agent():
         return reply.error or "accepted"
 
     kbd.mode = mod.PAIRING
+    kbd.agent_registered_now = True
     check("first candidate in window", ask(HOST), "accepted")
     check("no second candidate", ask(HOST + "_BB"), "org.bluez.Error.Rejected")
     for mode in (mod.BLUETOOTH, mod.NORMAL):
@@ -640,7 +651,7 @@ def test_normal_releases():
     check("normal device: all-clear on both reports", sent,
           [(kbd.keyboard_path, bytes(8)), (kbd.mouse_path, bytes(8))])
     check("normal device: nothing remembered as reported", (kbd.held, kbd.trackpoint.reported), ([], 0))
-    check("normal device: the physical keys stay known", kbd.trackpoint.buttons, 1)
+    check("normal device: stale buttons cleared", kbd.trackpoint.buttons, 0)
     kbd.key_event(mod.EV_KEY, 42, 1)
     kbd.mouse_event(mod.EV_KEY, mod.BTN_RIGHT, 1)
     kbd.mouse_event(mod.EV_SYN, mod.SYN_REPORT, 0)
@@ -756,11 +767,13 @@ def test_dedicated_mode():
     mod.os, mod.GLib = Recorded(os, "kill"), Recorded(GLib, "timeout_add_seconds", "source_remove")
     sound, mutes = {"muted": False}, []
 
-    def set_mute(muted):
+    def set_mute(muted, target):
         mutes.append(muted)
         sound["muted"] = muted
+        return True
 
-    mod.sink_is_muted = lambda: sound["muted"]
+    mod.default_sink = lambda: ("1", "mock")
+    mod.sink_is_muted = lambda target: sound["muted"]
     mod.mute_sink = set_mute
     desktop = {"state": "active"}
     objects = {"1": ("tty1", scope), "2": ("tty2", "session-%d.scope" % (os.getuid() + 1)),
@@ -787,6 +800,8 @@ def test_dedicated_mode():
                                            "Active": GLib.Variant("b", active.get(ids[path], False))},))
         if method == "Activate" and denied["now"]:
             return GLib.Error("Access denied")   # what logind says without a seat's session
+        if method == "Activate":
+            active["2"] = True
         return GLib.Variant("()", ())                 # Activate
 
     def manager(path, iface, method):
@@ -798,6 +813,7 @@ def test_dedicated_mode():
 
     kbd = keyboard()
     kbd.leave_gui, kbd.reconcile = True, lambda *unused: None
+    kbd.display_owner = lambda: ":1.7"
     system, session = FakeBus(logind), FakeBus(manager)
     kbd.bus, kbd.session, kbd.mode_exporter = system, session, object()     # the mode is exported
     killed = mod.os.done.setdefault("kill", [])
@@ -815,7 +831,7 @@ def test_dedicated_mode():
     fresh()
     kbd.enter_mode(mod.BLUETOOTH, "single press")
     check("entering: the sound is muted and its state before is kept", (mutes, json.loads(mod.audio_state().read_text())),
-          ([True], {"muted": False}))
+          ([True], {"muted": False, "node": "mock"}))
     check("entering: the session manager is asked to log out", session.calls, look + [logout])
     check("entering: the status console comes in front at once and nothing is ended",
           (killed, activations(), requests()), ([], [console], request))
@@ -826,8 +842,8 @@ def test_dedicated_mode():
     desktop["state"] = "inactive"
     check("the desktop gone: the watcher ends", kbd.desktop_gone(), False)
     check("the desktop gone: the console session's processes get a hang-up", killed, hangups)
-    check("the desktop gone: the status console is asked again", activations(), [console, console])
-    check("the desktop gone: the console is asked to switch by itself as well", requests(), request * 2)
+    check("the desktop gone: no redundant activation", activations(), [console])
+    check("the desktop gone: no redundant request", requests(), request)
     check("the desktop gone: the logout was asked once, the desktop looked at twice", session.calls,
           look + [logout] + look + look)
     check("the sound stays off while the desktop went", kbd.keep_muted(), True)
@@ -841,7 +857,7 @@ def test_dedicated_mode():
     kbd.logout_started = time.monotonic() - mod.LOGOUT_SECONDS - 1
     check("no logout in time: the desktop's target is stopped, then the same as above",
           (kbd.desktop_gone(), session.calls, killed, activations()),
-          (False, look + [logout] + look + look[:1] + [stop], hangups, [console, console]))
+          (False, look + [logout] + look + look[:1] + [stop], hangups, [console]))
     kbd.enter_mode(mod.NORMAL, "single press")
 
     fresh()
@@ -852,26 +868,22 @@ def test_dedicated_mode():
     check("back before the desktop went: the sound is as it was", (mutes, sound["muted"]), ([True, False], False))
 
     fresh()
-    denied["now"] = True                        # a program in no session on the seat
+    denied["now"] = True
     kbd.enter_mode(mod.BLUETOOTH, "single press")
-    kbd.logout_started = time.monotonic() - mod.LOGOUT_SECONDS - 1
-    kbd.desktop_gone()
-    check("logind refuses: the console is asked to switch itself, and again later",
-          (requests(), sorted(entry[0] for entry in timers), activations()),
-          (request * 2, [1, mod.FRONT_SECONDS, mod.FRONT_SECONDS, mod.MUTE_SECONDS], [console, console]))
-    check("asking again while the console is not in front goes on", kbd.show_console(1), False)
-    check("... each time", (requests(), activations(), sorted(entry[0] for entry in timers)),
-          (request * 3, [console] * 3, [1] + [mod.FRONT_SECONDS] * 3 + [mod.MUTE_SECONDS]))
-    active["2"] = True
-    check("the console in front: no more asking", (kbd.show_console(2), requests(), activations()),
-          (False, request * 3, [console] * 3))
-    active["2"] = False
-    before = len(timers)
-    check("after FRONT_TRIES the asking stops", (kbd.show_console(mod.FRONT_TRIES), len(timers)), (False, before))
-    kbd.enter_mode(mod.NORMAL, "single press")
-    check("back in the normal device: the console is not asked for", (kbd.show_console(1), requests()),
-          (False, request * 4))
-
+    generation = kbd.console_generation
+    for n in range(1, mod.FRONT_TRIES + 1):
+        kbd.leave_desktop(n, generation)
+    check("activation failed: bounded attempts", (len(requests()), len(activations())),
+          (mod.FRONT_TRIES, mod.FRONT_TRIES))
+    check("activation failed: local control without muting or ending a session",
+          (kbd.mode, mutes, killed, session.calls), (mod.NORMAL, [], [], []))
+    fresh()
+    kbd.enter_mode(mod.BLUETOOTH, "new mode")
+    before = list(session.calls)
+    kbd.leave_desktop(1, generation)
+    check("stale retries do nothing", session.calls, before)
+    kbd.enter_mode(mod.NORMAL, "test")
+    fresh()
     del objects["2"]
     fresh()
     kbd.enter_mode(mod.BLUETOOTH, "single press")

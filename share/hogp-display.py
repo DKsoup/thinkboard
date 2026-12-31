@@ -14,8 +14,8 @@ hogp-kbd.py reads it through its own evdev node. When the mode returns to normal
 mode is restored and VT --back-vt is activated (default tty1, the login prompt). If hogp-kbd.py
 leaves the session bus, the keyboard is restored and the screen says so, so Ctrl+Alt+Fn works.
 
-This VT comes in front on hogp-kbd.py's signal RequestConsole, which it gives once the desktop
-session has ended: logind lets a program switch VTs from a session on the seat, as this one is,
+This VT comes in front on hogp-kbd.py's signal RequestConsole, which precedes desktop
+logout: logind lets a program switch VTs from a session on the seat, as this one is,
 and asks for a password otherwise, so hogp-kbd.py cannot do it where it runs (a user service).
 
 The console's 16 palette entries are replaced
@@ -30,12 +30,14 @@ import argparse
 import calendar
 import curses
 import fcntl
+import json
 import locale
 import logging
 import os
 import runpy
 import signal
 import sys
+import tempfile
 import time
 import unicodedata
 from pathlib import Path
@@ -56,6 +58,7 @@ HOGP_PATH = "/org/x230/hogp"
 HOGP_IFACE = "org.x230.Hogp"
 XML_MODE = """<node><interface name="org.x230.Hogp">
   <property name="Mode" type="s" access="read"/>
+  <property name="Adapter" type="s" access="read"/>
   <property name="PairingUntil" type="d" access="read"/>
   <property name="Name" type="s" access="read"/>
   <signal name="RequestConsole"/>
@@ -123,6 +126,43 @@ MONTHS = ("January", "February", "March", "April", "May", "June", "July", "Augus
 log = logging.getLogger("display")
 
 
+class ConsoleState:
+    """Per-login snapshot for tty2. Only restore values our last process installed."""
+
+    def __init__(self, path):
+        self.path = path
+        self.data = {}
+        try:
+            if path.is_file() and not path.is_symlink() and path.stat().st_size < 100000:
+                data = json.loads(path.read_text())
+                if isinstance(data, dict):
+                    self.data = data
+        except (OSError, ValueError):
+            log.warning("cannot read previous panel state")
+
+    def save(self, **changes):
+        data = dict(self.data, **changes)
+        with tempfile.NamedTemporaryFile("w", dir=self.path.parent, delete=False) as stream:
+            try:
+                json.dump(data, stream)
+                stream.flush()
+                os.replace(stream.name, self.path)
+            finally:
+                Path(stream.name).unlink(missing_ok=True)
+        self.data = data
+
+    def resume(self, console):
+        # K_OFF must never become the baseline after a service crash.
+        mode = self.data.get("keyboard")
+        if console.original == K_OFF and type(mode) is int and mode in range(K_OFF):
+            console.original = mode
+            console.off = True
+            console.keyboard(False)
+        if self.data.get("font"):
+            module = runpy.run_path(str(HERE / "vt_font.py"))
+            module["recover_font"](console.fd, self)
+
+
 class Console:
     """The VT the program runs on: its keyboard mode and which VT is in front."""
 
@@ -132,6 +172,7 @@ class Console:
         self.original = None           # the keyboard mode found at start
         self.off = False
         self.number = None             # this VT's number, for whether it is in front
+        self.snapshot = None
         self.saved_palette = None      # the VT's palette, once this program has replaced it
         try:
             name = os.ttyname(fd)
@@ -164,6 +205,19 @@ class Console:
                 log.info("no console palette on fd %d: %s", self.fd, error.strerror)
                 return False
             self.saved_palette = bytes(saved)
+            if self.snapshot and colours is not None:
+                previous = self.snapshot.data
+                applied = bytes(int(c[i:i + 2], 16) for c in colours for i in (0, 2, 4))
+                try:
+                    original = bytes.fromhex(previous.get("palette", ""))
+                    if len(original) == 48 and saved.hex() == previous.get("applied"):
+                        self.saved_palette = original
+                    self.snapshot.save(palette=self.saved_palette.hex(), applied=applied.hex(),
+                                       keyboard=self.original)
+                except (OSError, ValueError, TypeError):
+                    log.warning("cannot save console state")
+                    self.saved_palette = None
+                    return False
             log.info("the VT's palette is kept for when the program ends")
         if colours is None:
             wanted = self.saved_palette
@@ -184,6 +238,12 @@ class Console:
 
     def keyboard(self, off):
         """K_OFF while a Bluetooth mode is on, the saved mode otherwise; only on a change."""
+        if off and self.snapshot and self.snapshot.data.get("keyboard") != self.original:
+            try:
+                self.snapshot.save(keyboard=self.original)
+            except OSError:
+                log.warning("cannot save console keyboard mode")
+                return
         if self.original is None or off == self.off:
             return
         try:
@@ -228,6 +288,7 @@ class Status:
         self.bluetooth = None          # "on" / "off" / None until BlueZ has answered
         self.dirty = True
         self.checked = 0.0
+        self.adapter = "/org/bluez/hci0"
         self.surface = Surface()
         self.system_bus = system_bus
         if system_bus is not None:
@@ -254,6 +315,7 @@ class Status:
             log.warning("cannot read the mode of %s: %s", name, error.message)
             return
         props = reply.unpack()[0]
+        self.adapter = props.get("Adapter", "/org/bluez/hci0")
         self.take_mode(props.get("Mode", NORMAL), props.get("PairingUntil", 0.0), props.get("Name", self.name))
 
     def daemon_vanished(self, conn, name):
@@ -286,9 +348,13 @@ class Status:
 
     def refresh(self, now, interval=2.0):
         """Asks BlueZ for the devices when something changed or every interval seconds."""
-        if self.system_bus is None or (not self.dirty and now - self.checked < interval):
+        if self.system_bus is None:
+            self.dirty = False
+            return
+        if not self.dirty and 0 <= now - self.checked < interval:
             return
         self.checked = now
+        self.dirty = False
         try:
             reply = self.system_bus.call_sync(BLUEZ, "/", OBJECT_MANAGER, "GetManagedObjects", None,
                                               None, Gio.DBusCallFlags.NONE, 2000, None)
@@ -298,16 +364,19 @@ class Status:
                 log.warning("BlueZ does not answer: %s", error.message)
             self.bluetooth, self.devices, self.discoverable = "off", {}, False
             return
-        self.bluetooth, self.devices, self.discoverable = "on", {}, False
+        adapter = objects.get(self.adapter, {}).get(ADAPTER_IFACE, {})
+        powered = bool(adapter.get("Powered"))
+        self.bluetooth = "on" if powered else "off"
+        self.discoverable = powered and bool(adapter.get("Discoverable"))
+        self.devices = {}
         for path, interfaces in objects.items():
+            if not path.startswith(self.adapter + "/"):
+                continue
             props = interfaces.get(DEV_IFACE)
             if props is not None:
                 self.devices[path] = {"alias": props.get("Alias") or props.get("Address", path.rsplit("/", 1)[-1]),
                                       "address": props.get("Address", ""),
                                       "connected": bool(props.get("Connected", False))}
-            adapter = interfaces.get(ADAPTER_IFACE)
-            if adapter is not None and adapter.get("Powered", False):
-                self.discoverable = bool(adapter.get("Discoverable", False))
 
     def hosts(self):
         """The devices with the connected ones first, then by name."""
@@ -832,6 +901,15 @@ def main():
     if not os.isatty(0) or not os.isatty(1):
         sys.exit("hogp-display must run on a terminal")
     console = Console(0, args.back_vt, not args.no_kbd_off)
+    runtime = Path("/run/user") / str(os.getuid())
+    if console.number == 2 and console.original is not None and runtime.is_dir():
+        console.snapshot = ConsoleState(runtime / "thinkboard-tty2.json")
+        try:
+            console.snapshot.resume(console)
+        except (OSError, ValueError, TypeError, KeyError):
+            log.warning("cannot recover the previous panel font")
+            # Do not use an unrestored font as the baseline for another edit.
+            console.snapshot = None
 
     def own_session():
         """logind's object path of the login session this program runs in: from XDG_SESSION_ID,
@@ -873,7 +951,11 @@ def main():
         if console.number is not None:
             console.activate(console.number)
 
+    was_on = None
+
     def asked(conn, sender, path, iface, member, params):
+        nonlocal was_on
+        was_on = True  # Also switch back if cancelled between two paint ticks.
         bring_to_front()
 
     if session_bus is not None:
@@ -906,7 +988,6 @@ def main():
     loop = GLib.MainLoop()
     shown = None
     painted = 0.0
-    was_on = None
     was_visible = False
 
     def quit(signum=None):
@@ -932,10 +1013,10 @@ def main():
         glyphs = None
         if CHINESE and console.number is not None:
             try:
-                if console.number != 2 or console.original is None:
+                if console.number != 2 or console.original is None or console.snapshot is None:
                     raise ValueError("not the dedicated console")
                 if font is None:
-                    font = runpy.run_path(str(HERE / "vt_font.py"))["PanelFont"](console.fd)
+                    font = runpy.run_path(str(HERE / "vt_font.py"))["PanelFont"](console.fd, console.snapshot)
                 previous = font.mapping
                 glyphs = font.prepare(canvas.cells)
                 if glyphs is not previous:
@@ -988,14 +1069,33 @@ def main():
         GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, quit, sig)
     if args.seconds:
         GLib.timeout_add_seconds(args.seconds, quit)
-    GLib.timeout_add(200, tick)
+    failure = []
+
+    def guarded_tick():
+        try:
+            return tick()
+        except Exception as error:
+            # GLib otherwise swallows a Python callback exception and leaves
+            # the service alive with an unresponsive console.
+            failure.append(error)
+            loop.quit()
+            return False
+
+    GLib.timeout_add(200, guarded_tick)
     try:
         loop.run()
+        if failure:
+            raise failure[0]
     finally:
         console.keyboard(False)
         restore_font()
-        curses.endwin()
-        console.palette(None)
+        try:
+            curses.endwin()
+        finally:
+            console.palette(None)
+            if (console.snapshot and not console.off and not console.snapshot.data.get("font")
+                    and getattr(console, "applied", None) == console.saved_palette):
+                console.snapshot.path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

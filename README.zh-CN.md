@@ -8,12 +8,12 @@ ThinkBoard 把 **ThinkPad X230** 变成 Mac 的蓝牙键盘和鼠标。用你熟
 
 X230 通过内置蓝牙发送标准 BLE HID 报告。Mac 直接在系统蓝牙设置里配对，无需额外安装驱动或接收程序。
 
-**1.0.0-rc.1** · Arch Linux x86_64 · 单一接收端 · [MIT + NO CLAUDE](LICENSE)
+**1.0.0-rc.2** · Arch Linux x86_64 · 单一接收端 · [MIT + NO CLAUDE](LICENSE)
 
 [快速安装](#快速安装) · [首次配对](#首次配对) · [日常操作](#日常操作) · [专用模式](#专用模式) · [故障排查](#故障排查) · [卸载](#卸载)
 
 > [!IMPORTANT]
-> [ThinkBoard v1.0.0-rc.1](https://github.com/DKsoup/thinkboard/releases/tag/v1.0.0-rc.1) 是 GitHub 预发布版，尚未发布到 npm。建议先在备用 X230 上试用。若已有旧版服务，请保留原配置，只运行 `thinkboard status` 和 `thinkboard doctor`。当前版本不自动迁移旧安装。
+> 这是本地候选版 **v1.0.0-rc.2**，尚未发布到 GitHub Releases 或 npm。[GitHub 上的 RC.1](https://github.com/DKsoup/thinkboard/releases/tag/v1.0.0-rc.1) 对应上一版。请先在备用 X230 上验证。由 ThinkBoard CLI 管理的 RC.1 可按[更新](#更新)步骤升级。遇到更早的旧服务，请保留原配置，仅运行 `thinkboard status` 和 `thinkboard doctor`。
 
 ## 快速安装
 
@@ -40,28 +40,26 @@ sudo pacman -S --needed git nodejs npm python python-gobject bluez bluez-utils
 
 ### 2. 安装命令行工具
 
-将[安装包](https://github.com/DKsoup/thinkboard/releases/download/v1.0.0-rc.1/thinkboard-1.0.0-rc.1.tgz)和 [SHA-256 校验文件](https://github.com/DKsoup/thinkboard/releases/download/v1.0.0-rc.1/thinkboard-1.0.0-rc.1.tgz.sha256) 下载到同一目录，进入该目录并跳过构建步骤。如果想从源码构建同一版本，请执行以下命令。
+将本次提供的 `thinkboard-1.0.0-rc.2.tgz` 和 `thinkboard-1.0.0-rc.2.tgz.sha256` 放在同一目录，进入该目录后跳过构建步骤。若使用源码压缩包，请先解压，在包含 `package.json` 的项目根目录执行以下命令。
 
 ```sh
-git clone --branch v1.0.0-rc.1 --depth 1 https://github.com/DKsoup/thinkboard.git
-cd thinkboard
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm run bundle
 cd dist
 ```
 
-在安装包目录中执行 `sha256sum -c thinkboard-1.0.0-rc.1.tgz.sha256`，确认结果为 `OK` 后再安装。
+在安装包目录中执行 `sha256sum -c thinkboard-1.0.0-rc.2.tgz.sha256`，确认结果为 `OK` 后再安装。
 
 用普通账户安装。下面的 npm 命令从本地文件读取安装包，只安装命令行工具，不会启动键鼠服务。
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
-npm install --global --prefix "$HOME/.local" --offline --ignore-scripts --no-audit --no-fund ./thinkboard-1.0.0-rc.1.tgz
+npm install --global --prefix "$HOME/.local" --offline --ignore-scripts --no-audit --no-fund ./thinkboard-1.0.0-rc.2.tgz
 thinkboard --version
 thinkboard doctor
 ```
 
-版本应显示 `1.0.0-rc.1`。`doctor` 会检查蓝牙、输入设备、系统依赖和旧版配置。如果新终端找不到命令，可直接使用 `"$HOME/.local/bin/thinkboard"`，或把上面的 `export PATH` 加入自己的 shell 配置。
+版本应显示 `1.0.0-rc.2`。`doctor` 会检查蓝牙、输入设备、系统依赖和旧版配置。如果新终端找不到命令，可直接使用 `"$HOME/.local/bin/thinkboard"`，或把上面的 `export PATH` 加入自己的 shell 配置。
 
 ### 3. 预览并启用服务
 
@@ -89,7 +87,7 @@ thinkboard status
 ## 首次配对
 
 1. **在 Mac 上**打开「系统设置 → 蓝牙」，停留在设备列表。
-2. **在 X230 上**双击 <kbd>ThinkVantage</kbd>，打开最长 120 秒的配对窗口。
+2. **在 X230 上**双击 <kbd>ThinkVantage</kbd>。蓝牙配对代理就绪后，程序开始广播并开启最长 120 秒的配对窗口。如果代理注册失败，程序会取消配对，保留原来可用的连接或回到普通模式。
 3. **在 Mac 上**选择 **ThinkPad X230** 并连接。配对采用 Just Works，请在可信环境中操作，避免附近其他设备抢先请求配对。
 4. 配对成功后会进入蓝牙模式。等键盘和鼠标都连接就绪，在 Mac 的空白文档中试打一行文字，再推动小红点。
 5. 单按 <kbd>ThinkVantage</kbd> 切回 X230。下次使用同一台 Mac 时，单按即可再次进入蓝牙模式。
@@ -118,7 +116,7 @@ thinkboard status
 tty2 显示中文需要 Pango 和中文字体，例如 Noto Sans CJK（Arch 软件包为 `pango` 和 `noto-fonts-cjk`）。状态屏仅在 tty2 临时补充中文字形，保留原行列数，正常退出时恢复字体。若控制台或字体不支持中文，状态屏会回退到英文，桌面通知仍按键盘服务的 Beta 和语言设置显示。
 
 > [!CAUTION]
-> 开启 `--dedicated` 后，进入蓝牙或配对模式可能注销桌面。若桌面在 3 秒内未退出，程序可能强制停止图形会话并结束 tty1 会话。**先保存工作。切回普通模式无法找回未保存的内容。**
+> **先保存工作。** `--dedicated` 允许注销桌面。配对期间可先显示状态页。确认 tty2 已在前台且接收端能接收键鼠输入后，程序才请求注销。切屏失败或状态屏退出会退回普通模式。如果桌面在 3 秒后仍在运行，且上述条件仍成立，程序可能强制停止图形会话并结束 tty1 会话。切回普通模式无法找回未保存的内容。
 
 三个选项可以独立使用。下面只预览变更。
 
@@ -132,7 +130,9 @@ thinkboard setup --dry-run --dedicated --boot --one-seat
 | `--boot` | 为当前账户开启 systemd linger，允许用户服务在登录前启动。服务启动时仍处于普通模式 |
 | `--one-seat` | 关闭当前用户的 WirePlumber 蓝牙座席监控和 BLE MIDI，影响同一账户的其他蓝牙用途。下次登录生效 |
 
-确认后去掉 `--dry-run`，仅保留需要的选项。已安装的用户如需切换策略、适配器或接收端，请先返回普通模式，执行 `thinkboard uninstall`，再用新参数配置。无需重装 npm 工具。
+确认后去掉 `--dry-run`，仅保留需要的选项。更改策略、适配器或显式指定的 `--host` 时，请先返回普通模式，执行 `thinkboard uninstall`，再用新参数配置。无需重装 npm 工具。
+
+专用模式仅在保存原输出设备的静音状态后才会静音。如果 PipeWire 暂时不可用或默认输出改变，程序会保留记录，等原输出恢复为默认设备后重试。状态屏仅显示所选适配器。蓝牙电量取自内置电池，无法读取时返回不可用。
 
 ## 故障排查
 
@@ -144,7 +144,19 @@ thinkboard setup --dry-run --dedicated --boot --one-seat
 thinkboard stop
 ```
 
-如果 CLI 已不可用，可用 `systemctl --user stop thinkboard.service`。需要重新启动时运行 `thinkboard start`，然后用 `thinkboard status` 确认模式。
+即使安装事务挂起或安装清单损坏，`thinkboard stop` 仍能停止可确认归属的服务，并保留恢复记录。若 CLI 不可用或无法识别服务，先用 `systemctl --user cat thinkboard.service` 确认服务确实属于 ThinkBoard，再用 `systemctl --user stop thinkboard.service`。需要重新启动时运行 `thinkboard start`，然后用 `thinkboard status` 确认模式。
+
+### 更换自动记录的接收端
+
+断线、丢失旧电脑或解除蓝牙绑定都不会自动信任新电脑。先切回普通模式，让旧电脑断开连接。旧电脑丢失时，请在 X230 的蓝牙设置中移除它的绑定。然后运行以下命令。
+
+```sh
+thinkboard stop
+thinkboard forget-host
+thinkboard start
+```
+
+这只清除所选适配器上自动记录的接收端，不会删除蓝牙绑定，也不会更改显式配置的 `--host`。双击模式键重新配对。
 
 ### Mac 已连接，但键鼠没有反应
 
@@ -161,7 +173,7 @@ thinkboard stop
 
 ## 更新
 
-先切回普通模式，按上面的 npm 安装命令换成新版文件名，再运行 `thinkboard setup --dry-run` 和 `thinkboard setup`。若受管文件与配置完全相同，工具会跳过重装和重启。
+先切回普通模式并保存工作。用上面的命令安装新 CLI，然后运行 `thinkboard setup --dry-run` 和 `thinkboard setup`。若受管文件与配置相同，工具检查系统文件后跳过重装和重启。实际升级会更新键鼠服务，并在专用模式下同步重启运行中的状态屏。用 `thinkboard status` 核实服务版本与模式。
 
 ## 卸载
 

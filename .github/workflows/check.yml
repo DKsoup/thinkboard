@@ -2,6 +2,7 @@ name: ThinkBoard checks
 on:
   push:
     branches: [dev, main, 'release/**']
+    tags: ['v*']
   pull_request:
 permissions:
   contents: read
@@ -20,6 +21,7 @@ jobs:
       - run: npm test
       - run: npm run test:engine
       - run: npm run bundle
+      - run: cd dist && sha256sum --check thinkboard-*.tgz.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: thinkboard-package

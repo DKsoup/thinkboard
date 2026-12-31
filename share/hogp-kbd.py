@@ -23,6 +23,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 import gi
@@ -56,6 +57,23 @@ def mouse_report(buttons, x, y, wheel=0, pan=0):
     return bytes([buttons, x & 0xFF, y & 0xFF, wheel & 0xFF, pan & 0xFF, 0, 0, 0])
 
 
+def battery_level(root="/sys/class/power_supply"):
+    try:
+        supplies = sorted(pathlib.Path(root).glob("BAT*"))
+    except OSError:
+        return None
+    for supply in supplies:
+        try:
+            if (supply / "type").read_text().strip() != "Battery":
+                continue
+            level = int((supply / "capacity").read_text())
+            if 0 <= level <= 100:
+                return level
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def audio_state():
     """The file with the mute state to restore, as a path object: a fixed name in this program's
     state directory under the home directory, resolved and checked to lie in exactly that
@@ -67,30 +85,38 @@ def audio_state():
     return path
 
 
-def sink_is_muted():
-    """Whether PipeWire's default sink is muted; None when it cannot be told."""
+def default_sink():
+    """Identify the node as well as the temporary numeric PipeWire ID."""
     try:
-        done = subprocess.run(["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], check=False,
-                              capture_output=True, text=True, timeout=5, env=RUNTIME_ENV)
-    except (OSError, subprocess.SubprocessError) as error:
-        log.warning("wpctl get-volume: %s", error)
+        result = subprocess.run(["/usr/bin/wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"],
+                                check=True, capture_output=True, text=True, timeout=3, env=RUNTIME_ENV)
+        number = re.search(r"^\s*id\s+(\d+),", result.stdout, re.M)
+        node = re.search(r'^\s*\*?\s*node\.name\s*=\s*"([^"]+)"', result.stdout, re.M)
+        if number and node:
+            return number[1], node[1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def sink_is_muted(target):
+    try:
+        done = subprocess.run(["/usr/bin/wpctl", "get-volume", target], check=True,
+                              capture_output=True, text=True, timeout=3, env=RUNTIME_ENV)
+    except (OSError, subprocess.SubprocessError):
         return None
-    if done.returncode != 0:
-        log.warning("wpctl get-volume: %s", done.stderr.strip() or done.returncode)
+    if not re.match(r"^Volume:\s*\d", done.stdout.strip()):
         return None
     return "[MUTED]" in done.stdout
 
 
-def mute_sink(muted):
-    """Mutes (or unmutes) PipeWire's default sink."""
+def mute_sink(muted, target):
     try:
-        done = subprocess.run(["/usr/bin/wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if muted else "0"],
-                              check=False, capture_output=True, text=True, timeout=5, env=RUNTIME_ENV)
-    except (OSError, subprocess.SubprocessError) as error:
-        log.warning("wpctl set-mute: %s", error)
-        return
-    if done.returncode != 0:
-        log.warning("wpctl set-mute: %s", done.stderr.strip() or done.returncode)
+        done = subprocess.run(["/usr/bin/wpctl", "set-mute", target, "1" if muted else "0"],
+                              check=False, capture_output=True, text=True, timeout=3, env=RUNTIME_ENV)
+        return done.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 KEYBOARD_REPORT_ID = 0x01
@@ -116,7 +142,7 @@ def report_map(keyboard_id, mouse_id, consumer_id=CONSUMER_REPORT_ID, system_id=
     0x95, 0x01, 0x75, 0x08, 0x81, 0x01,        # reserved byte
     0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65,
     0x19, 0x00, 0x29, 0x65, 0x81, 0x00,        # six key codes
-    0x05, 0x08, 0x95, 0x01, 0x75, 0x01, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02,  # LED bits
+    0x05, 0x08, 0x95, 0x05, 0x75, 0x01, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02,  # LED bits
     0x95, 0x01, 0x75, 0x03, 0x91, 0x01,        # padding
     0xC0,
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,        # Generic Desktop page, Mouse, Application
@@ -268,6 +294,7 @@ HOGP_PATH = "/org/x230/hogp"
 HOGP_IFACE = "org.x230.Hogp"
 XML_MODE = """<node><interface name="org.x230.Hogp">
   <property name="Mode" type="s" access="read"/>
+  <property name="Adapter" type="s" access="read"/>
   <property name="PairingUntil" type="d" access="read"/>
   <property name="Name" type="s" access="read"/>
   <signal name="RequestConsole"/>
@@ -496,9 +523,16 @@ class HogpKeyboard:
         self.candidate = None
         self.devices = {}
         self.bluez_owner = None
-        self.desktop_guard = False
+        self.panel_owner = None
+        self.panel_ready = False
+        self.audio_retry = None
+        self.console_generation = 0
+        self.agent_attached = False
+        self.battery_path = BASE + "/battery/level"
+        self.battery_timer = None
         self.agent_registered_now = False
         self.agent_busy = False
+        self.pairing_origin = NORMAL
         self.links = set()         # BlueZ paths of the hosts whose GATT link is up right now
         self.held = []             # HID usages of the physical keys that are down, oldest first
         self.usage = dict(HID_USAGE)
@@ -623,10 +657,31 @@ class HogpKeyboard:
         self.characteristic(hid + "/protocol_mode", hid, uuid16(0x2A4E),
                             ["read", "write-without-response"], [0x01])   # report protocol
         self.characteristic(hid + "/control_point", hid, uuid16(0x2A4C), ["write-without-response"], [0x00])
-        self.characteristic(bas + "/level", bas, uuid16(0x2A19), ["read", "notify"], [100])
+        level = battery_level()
+        self.characteristic(self.battery_path, bas, uuid16(0x2A19), ["read", "notify"],
+                            [] if level is None else [level])
         self.exporter.object_manager(BASE)
 
+    def refresh_battery(self):
+        level = battery_level()
+        if level is None:
+            self.value[self.battery_path] = b''
+            return None
+        value = bytes([level])
+        if self.value.get(self.battery_path) != value:
+            self.value[self.battery_path] = value
+            if self.battery_path in self.notified and self.links == {self.receiver}:
+                self.emit_value(self.battery_path, value)
+        return level
+
+    def poll_battery(self):
+        self.refresh_battery()
+        return True
+
     def read_value(self, conn, sender, path, params, invocation):
+        if path == self.battery_path and self.refresh_battery() is None:
+            invocation.return_dbus_error("org.bluez.Error.Failed", "battery unavailable")
+            return
         # A method reply is always a tuple holding the out arguments. A value longer than
         # the ATT MTU arrives at the host in pieces: BlueZ asks for each piece by offset.
         options = params.unpack()[0]
@@ -671,7 +726,13 @@ class HogpKeyboard:
                         or (self.mode == PAIRING and self.candidate in peers))):
             invocation.return_dbus_error("org.bluez.Error.NotAuthorized", "ambiguous receiver")
             return
+        if path in self.notified:
+            invocation.return_value(None)
+            return
         self.notified.add(path)
+        if path == self.battery_path:
+            self.battery_timer = GLib.timeout_add_seconds(60, self.poll_battery)
+            self.refresh_battery()
         log.info("host subscribed to %s", path.rsplit("/", 1)[-1])
         invocation.return_value(None)
         # A report with every bit clear first: nothing may stay pressed from before the
@@ -689,16 +750,20 @@ class HogpKeyboard:
         self.sync_inputs()
 
     def stop_notify(self, conn, sender, path, params, invocation):
+        subscribed = path in self.notified
         self.notified.discard(path)
-        log.info("host unsubscribed from %s", path.rsplit("/", 1)[-1])
         invocation.return_value(None)
-        # The host has let go of this device (the link is gone or it stopped listening), so it
-        # holds nothing of ours any more: forget what was reported, not what is physically down.
-        if path == self.keyboard_path:
-            self.held = []
-        elif path == self.mouse_path:
-            self.trackpoint.reset()
+        if subscribed and path in (self.keyboard_path, self.mouse_path):
+            # Both grabs stop together. A physical release may never reach us.
+            self.release_reports()
+        if path == self.battery_path:
+            self.stop_battery()
         self.sync_inputs()
+
+    def stop_battery(self):
+        if self.battery_timer is not None:
+            GLib.source_remove(self.battery_timer)
+            self.battery_timer = None
 
     # ---- advertisement -------------------------------------------------------------
     def export_advertisement(self):
@@ -736,7 +801,9 @@ class HogpKeyboard:
         })
 
     def agent_released(self, conn, sender, path, params, invocation):
-        log.info("BlueZ released the agent")
+        self.agent_attached = self.agent_registered_now = False
+        if self.mode == PAIRING and not self.agent_busy:
+            self.cancel_pairing("pairing agent released")
         invocation.return_value(None)
 
     def reject(self, conn, sender, path, params, invocation):
@@ -748,7 +815,7 @@ class HogpKeyboard:
 
     def authorize(self, conn, sender, path, params, invocation):
         device = params.unpack()[0]
-        if (self.mode != PAIRING or not device.startswith(ADAPTER + "/dev_")
+        if (self.mode != PAIRING or not self.agent_registered_now or not device.startswith(ADAPTER + "/dev_")
                 or self.candidate not in (None, device) or self.receiver not in (None, device)):
             invocation.return_dbus_error("org.bluez.Error.Rejected", "pairing restricted")
             return
@@ -757,14 +824,15 @@ class HogpKeyboard:
 
     def authorize_service(self, conn, sender, path, params, invocation):
         device, uuid = params.unpack()
-        if (self.mode == PAIRING and device in (self.candidate, self.receiver)
+        if (self.mode == PAIRING and self.agent_registered_now and device in (self.candidate, self.receiver)
                 and uuid.lower() in (uuid16(0x1812), uuid16(0x180F), uuid16(0x180A))):
             invocation.return_value(None)
         else:
             invocation.return_dbus_error("org.bluez.Error.Rejected", "outside HID pairing")
 
     def agent_cancelled(self, conn, sender, path, params, invocation):
-        log.info("agent: request cancelled by BlueZ")
+        if self.mode == PAIRING:
+            self.cancel_pairing("pairing cancelled")
         invocation.return_value(None)
 
     # ---- what BlueZ reports about the peer -----------------------------------------
@@ -789,7 +857,6 @@ class HogpKeyboard:
 
     def remember_receiver(self, path):
         if self.receiver_file:
-            import tempfile
             self.receiver_file.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
             with tempfile.NamedTemporaryFile("w", dir=self.receiver_file.parent, delete=False) as f:
                 f.write(path)
@@ -831,14 +898,7 @@ class HogpKeyboard:
         ready = (self.receiver is not None and peers == {self.receiver}
                  and host.get("Bonded") and host.get("ServicesResolved"))
         if self.links and not ready:
-            if self.receiver in peers:
-                self.release_reports()
-            self.held.clear()
-            self.trackpoint.reset()
-            self.trackpoint.buttons = 0
-            for report in (self.keyboard_path, self.mouse_path, self.consumer_path, self.system_path):
-                if report in self.value:
-                    self.value[report] = bytes(len(self.value[report]))
+            self.release_reports(notify=self.receiver in peers)
         self.links = {self.receiver} if ready else set()
         self.sync_inputs()
 
@@ -847,6 +907,9 @@ class HogpKeyboard:
         if any(report) and (not self.host_listening() or self.mode != BLUETOOTH):
             return
         self.value[path] = bytes(report)
+        self.emit_value(path, report)
+
+    def emit_value(self, path, report):
         self.bus.emit_signal(self.bluez_owner or BLUEZ, path, "org.freedesktop.DBus.Properties",
                              "PropertiesChanged", GLib.Variant("(sa{sv}as)",
                              ("org.bluez.GattCharacteristic1", {"Value": ay(report)}, [])))
@@ -1066,36 +1129,64 @@ class HogpKeyboard:
                 return
         self.cancel_give_back()
         old, self.mode = self.mode, mode
+        if mode == PAIRING and old != PAIRING:
+            self.pairing_origin = old or NORMAL
         if old == PAIRING or mode == PAIRING:
             if self.candidate and self.receiver != self.candidate:
                 self.drop_subscriptions()
             self.candidate = None
-            if self.bluez_owner:
-                self.sync_agent()
         if old == BLUETOOTH and mode == PAIRING:
             self.release_reports()
         log.info("mode: %s -> %s (%s)", old or "start", mode, why)
         if self.pairing_timer is not None:
             GLib.source_remove(self.pairing_timer)
             self.pairing_timer = None
-        self.pairing_until = time.time() + PAIRING_SECONDS if mode == PAIRING else 0.0
-        if mode == PAIRING:
-            self.pairing_timer = GLib.timeout_add_seconds(PAIRING_SECONDS, self.pairing_over)
+        self.pairing_until = 0.0
         if mode == NORMAL:
-            # The host keeps its link but must not keep anything pressed.
             self.release_reports()
-        # The dedicated Bluetooth mode: the desktop is left once the keyboard works for another
-        # computer, and the sound comes back when the ThinkPad is the normal device again (also
-        # at a start in the normal mode, in case an earlier run left the sound off).
-        if self.leave_gui and mode != NORMAL and old in (None, NORMAL):
-            self.leave_desktop()
-        elif self.leave_gui and mode == NORMAL and old in (None, BLUETOOTH, PAIRING):
-            self.restore_audio()
+            # Give back the physical devices before any blocking audio or bus call.
+            self.close_inputs()
+            self.console_generation += 1
+            self.panel_owner = None
+            self.panel_ready = False
+            self.logout_started = 0
+            if self.leave_gui and old != NORMAL:
+                self.restore_audio()
         self.advertisement_failures = 0
         self.cancel_adv_retry()
+        if mode == PAIRING or old == PAIRING:
+            self.sync_agent()
+        if self.mode != mode:
+            return
+        self.reconcile()
+        if self.mode != mode:
+            return
+        if mode != PAIRING:
+            self.announce()
+            self.publish_mode()
+            if mode == BLUETOOTH:
+                self.request_panel()
+
+    def request_panel(self):
+        if self.leave_gui and self.panel_owner is None:
+            self.console_generation += 1
+            self.leave_desktop()
+
+    def cancel_pairing(self, reason):
+        previous = self.pairing_origin
+        if previous == BLUETOOTH and not self.host_listening():
+            previous = NORMAL
+        self.enter_mode(previous, reason)
+
+    def begin_pairing(self):
+        if self.mode != PAIRING or not self.agent_registered_now or self.pairing_timer is not None:
+            return
+        self.pairing_until = time.time() + PAIRING_SECONDS
+        self.pairing_timer = GLib.timeout_add_seconds(PAIRING_SECONDS, self.pairing_over)
         self.reconcile()
         self.announce()
         self.publish_mode()
+        self.request_panel()
 
     def pairing_over(self):
         self.pairing_timer = None
@@ -1111,7 +1202,13 @@ class HogpKeyboard:
         try:
             self.session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
             self.mode_exporter = Exporter(self.session)
+            if self.leave_gui:
+                self.session.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus",
+                                              "NameOwnerChanged", "/org/freedesktop/DBus",
+                                              "org.x230.Hogp.Display", Gio.DBusSignalFlags.NONE,
+                                              self.panel_changed)
             self.mode_exporter.object(HOGP_PATH, XML_MODE, {
+                "Adapter": GLib.Variant("s", ADAPTER),
                 "Mode": lambda: GLib.Variant("s", self.mode or NORMAL),
                 "PairingUntil": lambda: GLib.Variant("d", self.pairing_until),
                 "Name": lambda: GLib.Variant("s", self.name)})
@@ -1125,7 +1222,9 @@ class HogpKeyboard:
         """Coalesces TrackPoint counts and key taps for the status console. One signal every
         tenth of a second is enough for the ripple; a signal per event would wake the console
         for nothing."""
-        if self.mode_exporter is None or self.mode == NORMAL:
+        if not (self.leave_gui and self.panel_ready and self.panel_owner and self.mode_exporter):
+            return
+        if self.mode == NORMAL:
             return
         self.stir_dx += dx
         self.stir_dy += dy
@@ -1139,7 +1238,9 @@ class HogpKeyboard:
         self.stir_dx = self.stir_dy = self.stir_taps = 0
         if self.mode_exporter is None or not (dx or dy or taps):
             return False
-        self.session.emit_signal(None, HOGP_PATH, HOGP_IFACE, "Stir",
+        if not (self.leave_gui and self.panel_ready and self.panel_owner and self.mode != NORMAL):
+            return False
+        self.session.emit_signal(self.panel_owner, HOGP_PATH, HOGP_IFACE, "Stir",
                                  GLib.Variant("(iii)", (max(-2000, min(2000, dx)),
                                                        max(-2000, min(2000, dy)), min(taps, 8))))
         return False
@@ -1196,60 +1297,122 @@ class HogpKeyboard:
         service is PartOf graphical-session.target, as GNOME's are of its own target)."""
         reply = self.graphical_unit("org.freedesktop.DBus.Properties", "Get",
                                     GLib.Variant("(ss)", ("org.freedesktop.systemd1.Unit", "ActiveState")))
-        return reply is not None and reply.unpack()[0] in ("active", "activating", "reloading")
+        if reply is None:
+            return None
+        return reply.unpack()[0] in ("active", "activating", "reloading")
 
-    def leave_desktop(self):
-        """The dedicated Bluetooth mode: the sound goes off, the status console comes in front at
-        once, and the desktop session on the console VT ends. The session manager is asked to log
-        out while the screen has already changed; desktop_gone looks once a second and stops
-        whatever is still there after LOGOUT_SECONDS. Without a status console the desktop is
-        kept: nothing else would be left to look at."""
-        if self.desktop_guard:
-            try:
-                self.session.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
-                                       "org.freedesktop.DBus", "GetNameOwner",
-                                       GLib.Variant("(s)", ("org.x230.Hogp.Display",)), None,
-                                       Gio.DBusCallFlags.NONE, 1500, None)
-            except (GLib.Error, AttributeError):
-                log.warning("display is not ready, preserving desktop")
-                return
-        if self.session_on(self.status_tty) is None:
-            log.warning("the desktop is kept: no status console runs on %s", self.status_tty)
-            return
-        self.mute_audio()
-        self.show_console()
-        self.logout_started = time.monotonic()
-        if not self.desktop_running():
-            log.info("no desktop session to leave")
-            self.end_console_session()
-            return
-        if self.session is not None:
-            try:
-                self.session.call_sync(KSM_SERVER, KSM_PATH, KSM_IFACE, "closeSession", None, None,
+    def display_owner(self):
+        try:
+            reply = self.session.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                           "org.freedesktop.DBus", "GetNameOwner",
+                                           GLib.Variant("(s)", ("org.x230.Hogp.Display",)), None,
+                                           Gio.DBusCallFlags.NONE, 1500, None)
+            return reply.unpack()[0]
+        except (GLib.Error, AttributeError):
+            return None
+
+    def panel_changed(self, conn, sender, path, iface, signal_name, params):
+        _, old_owner, new_owner = params.unpack()
+        if self.panel_owner and old_owner == self.panel_owner and new_owner != old_owner:
+            self.enter_mode(NORMAL, "status console exited")
+            # A dead panel cannot switch back on the normal-mode signal.
+            local = self.session_on(self.console_tty)
+            if local and not local.get("active") and local.get("path"):
+                try:
+                    self.bus.call_sync(LOGIND, local["path"], LOGIND_SESSION, "Activate", None, None,
                                        Gio.DBusCallFlags.NONE, 2000, None)
-                log.info("the desktop is asked to log out")
-            except GLib.Error as error:
-                log.info("no session manager to ask (%s); the desktop will be stopped instead",
-                         error.message)
-        GLib.timeout_add_seconds(1, self.desktop_gone)
+                except GLib.Error:
+                    log.warning("could not activate the local console")
 
-    def desktop_gone(self):
-        """Once a second while the desktop logs out. When it is gone, or has had LOGOUT_SECONDS,
-        the login shell on the console VT ends and the status console comes in front; a forced
-        end is the stop of the systemd user target that the desktop's services are part of."""
-        if self.mode == NORMAL:
-            log.info("back in the normal device before the desktop went: nothing more is ended")
+    def handoff_ready(self):
+        return (self.leave_gui and self.mode == BLUETOOTH and self.panel_ready
+                and self.host_listening() and len(self.input_open) == len(self.input_nodes)
+                and self.panel_owner and self.display_owner() == self.panel_owner
+                and (self.session_on(self.status_tty) or {}).get("active", False))
+
+    def leave_desktop(self, tries=0, generation=None):
+        """Showing the panel can precede pairing. Logout requires a confirmed handoff."""
+        if not self.leave_gui or self.mode == NORMAL:
             return False
-        if self.desktop_running():
+        if generation is None:
+            generation = self.console_generation
+        if generation != self.console_generation:
+            return False
+        owner = self.display_owner()
+        session = self.session_on(self.status_tty)
+        if not owner or not session or self.panel_owner not in (None, owner):
+            self.enter_mode(NORMAL, "status console unavailable")
+            return False
+        self.panel_owner = owner
+        if not session["active"]:
+            if self.panel_ready or tries >= FRONT_TRIES:
+                self.enter_mode(NORMAL, "console switch failed")
+                return False
+            self.show_console()
+            if not (self.session_on(self.status_tty) or {}).get("active"):
+                GLib.timeout_add_seconds(FRONT_SECONDS, self.leave_desktop, tries + 1, generation)
+                return False
+        self.panel_ready = True
+        if self.mode != BLUETOOTH or not self.host_listening():
+            GLib.timeout_add_seconds(1, self.leave_desktop, tries, generation)
+            return False
+        self.sync_inputs()
+        if not self.handoff_ready():
+            if self.mode != NORMAL:
+                self.enter_mode(NORMAL, "handoff interrupted")
+            return False
+        self.mute_audio()
+        running = self.desktop_running()
+        if not self.handoff_ready():
+            self.enter_mode(NORMAL, "handoff interrupted")
+            return False
+        if running is None:
+            self.enter_mode(NORMAL, "cannot confirm desktop state")
+            return False
+        if not running:
+            self.end_console_session()
+            return False
+        self.logout_started = time.monotonic()
+        try:
+            result = self.session.call_sync(KSM_SERVER, KSM_PATH, KSM_IFACE, "closeSession", None, None,
+                                            Gio.DBusCallFlags.NONE, 2000, None)
+            if result.unpack() == (False,):
+                self.enter_mode(NORMAL, "desktop refused logout")
+                return False
+        except GLib.Error as error:
+            # A timeout may indicate a pending save dialog. Fail closed.
+            if Gio.DBusError.get_remote_error(error) not in (
+                    "org.freedesktop.DBus.Error.ServiceUnknown",
+                    "org.freedesktop.DBus.Error.NameHasNoOwner"):
+                self.enter_mode(NORMAL, "desktop logout not confirmed")
+                return False
+        GLib.timeout_add_seconds(1, self.desktop_gone, generation)
+        return False
+
+    def desktop_gone(self, generation=None):
+        if generation is not None and generation != self.console_generation:
+            return False
+        if not self.logout_started:
+            return False
+        if not self.handoff_ready():
+            if self.mode == BLUETOOTH:
+                self.enter_mode(NORMAL, "handoff cancelled")
+            return False
+        running = self.desktop_running()
+        if running is None:
+            self.enter_mode(NORMAL, "cannot confirm desktop state")
+            return False
+        if running:
             if time.monotonic() - self.logout_started < LOGOUT_SECONDS:
                 return True
-            log.warning("the desktop did not log out within %d s: its session is stopped", LOGOUT_SECONDS)
-            # Stop takes a mode. Without it the call is rejected and Plasma keeps running,
-            # so the keyboard and the pointer still land in the session behind the console.
+            if not self.handoff_ready():
+                self.enter_mode(NORMAL, "handoff cancelled")
+                return False
             self.graphical_unit("org.freedesktop.systemd1.Unit", "Stop",
                                 GLib.Variant("(s)", ("replace",)))
-        self.end_console_session()
-        self.show_console()
+        self.logout_started = 0
+        if self.handoff_ready():
+            self.end_console_session()
         return False
 
     def end_console_session(self):
@@ -1292,7 +1455,7 @@ class HogpKeyboard:
                 return session
         return None
 
-    def show_console(self, tries=0):
+    def show_console(self):
         """Puts the status console in front, and asks again every FRONT_SECONDS while it is not
         (it may just have been started anew on its VT). The console switches by itself, from its
         own session on the seat, on the RequestConsole signal: logind lets a seat's session switch
@@ -1304,23 +1467,19 @@ class HogpKeyboard:
             log.warning("no status console on %s: hogp-display.py does not run there", self.status_tty)
             return False
         if session["active"]:
-            if tries:
-                log.info("the status console on %s is in front", self.status_tty)
             return False
         if self.mode == NORMAL:
             return False
         if self.mode_exporter is not None:
-            self.session.emit_signal(None, HOGP_PATH, HOGP_IFACE, "RequestConsole", None)
+            self.session.emit_signal(self.panel_owner, HOGP_PATH, HOGP_IFACE, "RequestConsole", None)
         try:
             self.bus.call_sync(LOGIND, session["path"], LOGIND_SESSION, "Activate", None, None,
                                Gio.DBusCallFlags.NONE, 2000, None)
-            log.info("the status console on %s is in front", self.status_tty)
+            log.info("requested the status console on %s", self.status_tty)
             return False
         except GLib.Error as error:
             log.info("logind does not switch for this program (%s); the console is asked to do it",
                      error.message)
-        if tries < FRONT_TRIES:
-            GLib.timeout_add_seconds(FRONT_SECONDS, self.show_console, tries + 1)
         return False
 
     def tap_mic(self):
@@ -1432,23 +1591,11 @@ class HogpKeyboard:
             return
 
     def mute_audio(self):
-        """Forced silence while the keyboard works for another computer: the default sink is muted
-        and stays so (keep_muted repeats it, so a sink that appears is silent too), and whether it
-        was muted before is kept in a file, so that the normal device gets its sound back even if
-        this program was started again in between."""
+        """Never mute an output until its previous state is recoverable."""
         self.audio_user = False
-        path = audio_state()
-        if not path.exists():
-            was_muted = sink_is_muted()
-            if was_muted is not None:
-                try:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(json.dumps({"muted": was_muted}), encoding="utf-8")
-                except (OSError, ValueError) as error:
-                    log.warning("cannot keep the audio state: %s", error)
-        mute_sink(True)
         if self.mute_timer is None:
             self.mute_timer = GLib.timeout_add_seconds(MUTE_SECONDS, self.keep_muted)
+        self.keep_muted()
 
     def keep_muted(self):
         if self.mode == NORMAL:
@@ -1456,36 +1603,76 @@ class HogpKeyboard:
             return False
         if self.audio_user:
             return True
-        mute_sink(True)
+        sink = default_sink()
+        if not sink:
+            return True
+        target, node = sink
+        try:
+            path = audio_state()
+            if path.exists():
+                saved = json.loads(path.read_text())
+                if saved["node"] != node or not isinstance(saved["muted"], bool):
+                    return True
+            else:
+                muted = sink_is_muted(target)
+                if muted is None:
+                    return True
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+                    try:
+                        json.dump({"muted": muted, "node": node}, stream)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                        os.replace(stream.name, path)
+                    finally:
+                        pathlib.Path(stream.name).unlink(missing_ok=True)
+            mute_sink(True, target)
+        except (OSError, ValueError, KeyError, TypeError):
+            log.warning("audio snapshot unavailable")
         return True
 
+    def retry_audio(self):
+        self.audio_retry = None
+        if self.mode == NORMAL:
+            self.restore_audio()
+        return False
+
     def restore_audio(self):
-        """Back in the normal device: the sink is as it was before the Bluetooth mode."""
         if self.mute_timer is not None:
             GLib.source_remove(self.mute_timer)
             self.mute_timer = None
-        path = audio_state()
         try:
-            was_muted = json.loads(path.read_text(encoding="utf-8"))["muted"]
-            path.unlink()
-        except (OSError, ValueError, KeyError, TypeError):
-            return
-        if isinstance(was_muted, bool):
-            mute_sink(was_muted)
-            log.info("audio as it was before the Bluetooth mode (%s)", "muted" if was_muted else "on")
+            path = audio_state()
+            if not path.exists():
+                return
+            saved = json.loads(path.read_text())
+            sink = default_sink()
+            # RC.1 snapshots only stored the mute bit.
+            if (sink and saved.get("node", sink[1]) == sink[1] and isinstance(saved["muted"], bool)
+                    and mute_sink(saved["muted"], sink[0])):
+                path.unlink()
+                return
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            log.warning("cannot restore audio snapshot")
+        if self.mode == NORMAL and self.audio_retry is None:
+            self.audio_retry = GLib.timeout_add_seconds(MUTE_SECONDS, self.retry_audio)
 
-    def release_reports(self):
-        """Whatever the host has been told is pressed is let go: every subscribed report goes out
-        with all bits clear, and what was reported is forgotten (not what is physically down)."""
-        for path in (self.keyboard_path, self.mouse_path):
-            if path in self.notified:
-                self.send_report(path, [0] * 8)
-        if self.consumer_path in self.notified:
-            self.send_report(self.consumer_path, b"\x00")
-        if self.system_path in self.notified:
-            self.send_report(self.system_path, b"\x00")
-        self.held = []
+    def release_reports(self, notify=True):
+        """Clear all state before relinquishing either input device."""
+        for timer in ("consumer_timer", "lock_timer", "mic_timer", "stir_timer"):
+            source = getattr(self, timer)
+            if source is not None:
+                GLib.source_remove(source)
+                setattr(self, timer, None)
+        self.stir_dx = self.stir_dy = self.stir_taps = 0
+        self.held.clear()
         self.trackpoint.reset()
+        self.trackpoint.buttons = 0
+        for path, width in ((self.keyboard_path, 8), (self.mouse_path, 8),
+                            (self.consumer_path, 1), (self.system_path, 1)):
+            self.value[path] = bytes(width)
+            if notify and path in self.notified:
+                self.send_report(path, self.value[path])
 
     def host_listening(self):
         """A host can take the keys: some host's GATT link is up (connected, services resolved)
@@ -1500,9 +1687,9 @@ class HogpKeyboard:
         if not self.notified:
             return
         log.info("HID subscriptions dropped; no host is listening")
+        self.stop_battery()
         self.notified.clear()
-        self.held = []
-        self.trackpoint.reset()
+        self.release_reports(notify=False)
 
     def scan_links(self, after):
         """Reads which hosts have their GATT link up: PropertiesChanged only tells of changes, so
@@ -1535,9 +1722,12 @@ class HogpKeyboard:
         Otherwise they stay on this computer, even in a Bluetooth mode. If that mode sits with
         nobody listening, it is given up so the console can hand the keys back."""
         if self.mode == BLUETOOTH and self.host_listening():
+            if self.leave_gui and not self.panel_ready:
+                return
             self.cancel_give_back()
             self.open_inputs()
             return
+        self.logout_started = 0
         if self.input_open:
             log.info("no host is listening; keyboard and TrackPoint stay on this computer")
         self.close_inputs()
@@ -1585,6 +1775,8 @@ class HogpKeyboard:
         self.hold_awake(self.mode != NORMAL and self.leave_gui)
         self.sync_inputs()
         wanted = None if self.mode == NORMAL else self.mode
+        if wanted == PAIRING and not self.agent_registered_now:
+            wanted = None
         if wanted == self.advertised or self.advertisement_busy:
             return
         self.advertisement_busy = True
@@ -1695,7 +1887,7 @@ class HogpKeyboard:
         self.exporter.owner = self.bluez_owner
         self.bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
                                   "/org/freedesktop/DBus", BLUEZ, Gio.DBusSignalFlags.NONE,
-                                  lambda *unused: self.on_error("BlueZ owner changed", None))
+                                  lambda *unused: self.transport_lost("BlueZ owner changed"))
         self.bus.signal_subscribe(BLUEZ, "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved",
                                   None, None, Gio.DBusSignalFlags.NONE, self.removed)
         self.watch_devices()
@@ -1704,10 +1896,17 @@ class HogpKeyboard:
         self.call(ADAPTER, "org.bluez.GattManager1", "RegisterApplication",
                   GLib.Variant("(oa{sv})", (BASE, {})), self.application_registered)
 
+    def transport_lost(self, reason):
+        self.drop_subscriptions()
+        self.links.clear()
+        self.close_inputs()
+        self.on_error(reason, None)
+
     def removed(self, conn, sender, path, iface, signal_name, params):
         device, interfaces = params.unpack()
         if device == ADAPTER and "org.bluez.Adapter1" in interfaces:
-            self.on_error("adapter removed", None)
+            self.transport_lost("adapter removed")
+            return
         if "org.bluez.Device1" in interfaces:
             self.devices.pop(device, None)
             if device == self.receiver:
@@ -1715,26 +1914,51 @@ class HogpKeyboard:
             self.refresh_link()
 
     def sync_agent(self):
-        # Only take the default role during an explicit pairing window.
-        if self.agent_busy or self.agent_registered_now == (self.mode == PAIRING):
+        # Registration and becoming the default agent are distinct operations.
+        # Re-check the requested mode on every asynchronous completion.
+        if self.agent_busy:
             return
-        self.agent_busy = True
+        iface = "org.bluez.AgentManager1"
+        path = GLib.Variant("(o)", (self.agent_path,))
 
-        def done(registered):
+        def failed(method, error):
             self.agent_busy = False
-            self.agent_registered_now = registered
+            self.agent_registered_now = False
+            if method == "UnregisterAgent":
+                self.on_error(method, error)  # drop the connection and its agent
+            elif self.mode == PAIRING:
+                self.cancel_pairing("pairing agent unavailable")
+            else:
+                self.sync_agent()
+
+        def complete(reply):
+            self.agent_busy = False
+            self.agent_registered_now = self.agent_attached and self.mode == PAIRING
             self.sync_agent()
 
-        def registered(reply):
-            self.call(AGENT_MANAGER, "org.bluez.AgentManager1", "RequestDefaultAgent",
-                      GLib.Variant("(o)", (self.agent_path,)), lambda reply: done(True))
+        def detached(reply):
+            self.agent_attached = False
+            complete(reply)
 
-        if self.mode == PAIRING:
-            self.call(AGENT_MANAGER, "org.bluez.AgentManager1", "RegisterAgent",
-                      GLib.Variant("(os)", (self.agent_path, "NoInputNoOutput")), registered)
+        def attached(reply):
+            self.agent_attached = True
+            self.agent_busy = False
+            self.sync_agent()
+
+        if self.mode != PAIRING:
+            self.agent_registered_now = False
+            if self.agent_attached:
+                self.agent_busy = True
+                self.call(AGENT_MANAGER, iface, "UnregisterAgent", path, detached, failed)
+        elif self.agent_registered_now:
+            self.begin_pairing()
+        elif self.agent_attached:
+            self.agent_busy = True
+            self.call(AGENT_MANAGER, iface, "RequestDefaultAgent", path, complete, failed)
         else:
-            self.call(AGENT_MANAGER, "org.bluez.AgentManager1", "UnregisterAgent",
-                      GLib.Variant("(o)", (self.agent_path,)), lambda reply: done(False))
+            self.agent_busy = True
+            self.call(AGENT_MANAGER, iface, "RegisterAgent",
+                      GLib.Variant("(os)", (self.agent_path, "NoInputNoOutput")), attached, failed)
 
     def application_registered(self, reply):
         log.info("GATT application registered at %s", BASE)
@@ -1746,6 +1970,7 @@ class HogpKeyboard:
         # clear, and BlueZ is asked something afterwards so that it has handled those before this
         # process leaves the bus and the application disappears.
         self.cancel_adv_retry()
+        self.stop_battery()
         self.release_reports()
         self.close_inputs()
         try:
@@ -1819,12 +2044,12 @@ def main():
     # well-known name on the system bus anyway.
     bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
     keyboard = HogpKeyboard(bus, args.name, "", args.plain_modifiers, args.scroll_step)
-    keyboard.desktop_guard = True
     keyboard.leave_gui = args.dedicated and not args.no_logout
     keyboard.receiver_file = pathlib.Path(STATE_DIRECTORY) / ("receiver-" + args.adapter)
     if args.receiver:
         if not re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}", args.receiver):
             parser.error("invalid receiver")
+        keyboard.receiver_file = None  # never overwrite a prior automatic choice
         keyboard.receiver = ADAPTER + "/dev_" + args.receiver.upper().replace(":", "_")
     elif keyboard.receiver_file.exists():
         saved = keyboard.receiver_file.read_text().strip()

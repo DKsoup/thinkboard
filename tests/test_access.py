@@ -61,6 +61,67 @@ class TestAccess(unittest.TestCase):
             a.remove(a.json.loads(self.state.read_text()))
         self.assertEqual(a.RULE.read_text(),"manual change")
 
+    def test_interrupted_removal_recovers_once(self):
+        for failure in ("daemon-reload", "udevadm", "owners", "disable-linger"):
+            with self.subTest(failure=failure):
+                self.install()
+                data = a.json.loads(self.state.read_text())
+                data["linger"] = True
+                def fail(program, *args):
+                    if failure in (program, args[0]):
+                        raise OSError("interrupted")
+                self.commands.side_effect = fail
+                if failure == "owners":
+                    self.fake_chown.side_effect = OSError("interrupted")
+                with self.assertRaises(OSError):
+                    a.remove(data)
+                self.assertFalse(a.RULE.exists())
+                self.commands.side_effect = self.fake_chown.side_effect = None
+                a.managed_action(a.json.loads(self.state.read_text()), "restore")
+                self.commands.reset_mock()
+                restored = a.json.loads(self.state.read_text())
+                a.managed_action(restored, "restore")
+                self.commands.assert_not_called()
+                self.assertEqual(restored["phase"], "ready")
+                a.verify(restored, strict=True)
+                a.remove(restored)
+
+    def test_recovery_keeps_external_changes(self):
+        self.install()
+        data = a.json.loads(self.state.read_text())
+        a.RULE.unlink()
+        with self.assertRaises(ValueError):
+            a.restore(data)
+        data.update(phase="deleting", deleting=[a.RULE.name])
+        a.RULE.write_text("manual")
+        with self.assertRaises(ValueError):
+            a.restore(data)
+        self.assertEqual(a.RULE.read_text(), "manual")
+
+    def test_missing_middle_node_preserves_owner_alignment(self):
+        self.install()
+        data = a.json.loads(self.state.read_text())
+        data["owners"] = [10, 20, 30]
+        self.fake_chown.reset_mock()
+        a.hardware.return_value = [self.nodes[0], None, self.nodes[2]]
+        a.remove(data)
+        self.assertFalse(self.state.exists())
+        self.assertEqual([c.args[1] for c in self.fake_chown.call_args_list], [10, 30])
+
+    def test_refresh_old_panel_checks_templates(self):
+        data = dict(uid=1234, home="/home/test", dedicated=True, mask=0)
+        for path, body in a.templates(data).items():
+            path.write_text(body)
+        a.managed_action(data, "refresh-panel")
+        self.commands.assert_called_once_with("systemctl", "try-restart", a.PANEL.name)
+        a.managed_action(data, "restore-panel")
+        self.commands.assert_called_with("systemctl", "restart", a.PANEL.name)
+        self.commands.reset_mock()
+        a.PANEL.write_text("edited")
+        with self.assertRaises(ValueError):
+            a.managed_action(data, "refresh-panel")
+        self.commands.assert_not_called()
+
     def test_conflict(self):
         a.RULE.write_text("old")
         with self.assertRaises(ValueError):

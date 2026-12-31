@@ -43,7 +43,7 @@ function parse(args) {
   let [cmd] = positionals
   if (!args.length || flags.help) cmd = 'help'
   if (flags.version) cmd = 'version'
-  if (!['help','version','doctor','status','setup','uninstall','recover','start','stop'].includes(cmd)
+  if (!['help','version','doctor','status','setup','uninstall','recover','start','stop','forget-host'].includes(cmd)
       || positionals.length > 1) fail(t('invalidCommand'))
   for (const key of Object.keys(flags)) {
     if (cmd === 'setup' || ['version','help'].includes(cmd)) continue
@@ -70,9 +70,9 @@ function environment(home = os.homedir(), run = command) {
   const user = (...args) => run('systemctl', ['--user', ...args])
   const show = (property, target = unit) => run('systemctl', ['--user','show',target,'-p',property,'--value'], true)
   const mode = () => run('busctl', ['--user','get-property','org.x230.Hogp','/org/x230/hogp','org.x230.Hogp','Mode'], true)
-  const code = read(path.join(root, 'share/access.py'))
-  const catalog = require('../checksums.json')
   const system = (action, cfg) => {
+    const code = read(path.join(root, 'share/access.py'))
+    const catalog = require('../checksums.json')
     if (digest(code) !== catalog['share/access.py']) fail(t('helperChanged'))
     run('sudo', ['--','/usr/bin/python3','-I','-S','-c',code,language,action,cfg.id,
       ...(cfg.boot ? ['boot'] : []), ...(cfg.dedicated ? ['dedicated'] : [])])
@@ -91,7 +91,7 @@ function environment(home = os.homedir(), run = command) {
     }
   }
   const authenticate = () => run('sudo',['-v'])
-  return {home, run, user, show, mode, system, checkIdle, checkOwnership, authenticate}
+  return {home, run, user, show, mode, system, checkIdle, checkOwnership, authenticate, checkSystemFiles}
 }
 
 // A stopped pre-ThinkBoard service can still claim the devices on the next login.
@@ -189,15 +189,68 @@ function payload(cfg, source = root) {
   return result
 }
 
+// The privileged helper verifies the root-only ledger before changes. For a
+// no-op compare the readable system files without prompting for sudo.
+function checkSystemFiles(cfg, recorded, directory = '/') {
+  const files = ['etc/udev/rules.d/99-thinkboard-rc.rules']
+  if (cfg.dedicated) files.push('etc/systemd/system/thinkboard-panel.service',
+    'etc/systemd/system/thinkboard-keys.service', 'usr/lib/systemd/system-sleep/thinkboard-rc')
+  const hashes = {}
+  for (const name of files) {
+    const file = path.join(directory, name)
+    if (!fs.lstatSync(file, {throwIfNoEntry:false})?.isFile()) fail(t('systemFiles'))
+    hashes[name] = digest(read(file))
+    if (recorded && hashes[name] !== recorded[name]) fail(t('systemFiles'))
+  }
+  return hashes
+}
+
+function stopManaged(env, get, location) {
+  // Neither journal is parsed here. Match the complete generated unit, including
+  // the previous RC's restart policy, even during a partially applied upgrade.
+  const file = location(serviceFile)
+  if (env.show('FragmentPath') !== file || !fs.lstatSync(file, {throwIfNoEntry:false})?.isFile() ||
+      ![manifest, pending].some(key => fs.lstatSync(location(key), {throwIfNoEntry:false})?.isFile())) {
+    fail(t('stopUnknown'))
+  }
+  const body = get(serviceFile)
+  const template = read(path.join(root, 'share/thinkboard.service.in'))
+  const normalized = body.replace(/ --adapter hci\d+ --(?:no-logout|dedicated)(?: --receiver (?:[A-F0-9]{2}:){5}[A-F0-9]{2})?\n/,
+    ' --adapter @ADAPTER@ @PROFILE@\n')
+  if (body === normalized || (normalized !== template &&
+      normalized !== template.replace('StartLimitIntervalSec=0','StartLimitIntervalSec=120\nStartLimitBurst=6'))) {
+    fail(t('stopUnknown'))
+  }
+  env.user('stop', unit)
+}
+
+function forgetHost(env, cfg) {
+  if (cfg.host) fail(t('pinned'))
+  if (!/^hci\d+$/.test(cfg.adapter)) fail(t('corrupt'))
+  env.checkOwnership()
+  if (!['inactive','failed'].includes(env.show('ActiveState')) || env.mode()) fail(t('stopFirst'))
+  const file = safePath(env.home, '.local/state/thinkboard/receiver-' + cfg.adapter)
+  if (exists(file)) {
+    if (!fs.lstatSync(file).isFile() || !new RegExp('^/org/bluez/' + cfg.adapter +
+        '/dev_[A-F0-9]{2}(_[A-F0-9]{2}){5}$').test(read(file).trim())) fail(t('corrupt'))
+    fs.unlinkSync(file)
+  }
+  console.log(t('forgotten'))
+}
+
+function safePath(home, key) {
+  let p = home
+  for (const item of key.split('/')) {
+    p = path.join(p,item)
+    if (fs.lstatSync(p,{throwIfNoEntry:false})?.isSymbolicLink()) fail(t('symlink',p))
+  }
+  return p
+}
+
 function store(home) {
   function location(key) {
     if (!allowed.has(key)) fail(t('unknownPath'))
-    let p = home
-    for (const item of key.split('/')) {
-      p = path.join(p,item)
-      if (fs.lstatSync(p,{throwIfNoEntry:false})?.isSymbolicLink()) fail(t('symlink',p))
-    }
-    return p
+    return safePath(home, key)
   }
   const get = key => { const p = location(key); return exists(p) ? read(p) : null }
   const put = (key, data) => {
@@ -214,6 +267,15 @@ function store(home) {
 function transaction(env, args, preflight = doctor, source = root) {
   const {cmd,flags} = args
   const {get,put,location} = store(env.home)
+  if (cmd === 'stop') return stopManaged(env, get, location)
+  if (cmd === 'recover') {
+    const job = JSON.parse(get(pending))
+    if (!job) { console.log(t('noRecovery')); return }
+    env.checkIdle()
+    recover(job)
+    console.log(t('recovered'))
+    return
+  }
   const previous = JSON.parse(get(manifest))
   const mutating = !flags['dry-run']
   const cfg = {...(previous?.cfg || {id:randomUUID()}), ...flags}
@@ -232,21 +294,8 @@ function transaction(env, args, preflight = doctor, source = root) {
     if (preflight(env,cfg,!!previous).length) fail(t('preflight'))
     return
   }
-  if (cmd === 'recover') {
-    const job = JSON.parse(get(pending))
-    if (!job) { console.log(t('noRecovery')); return }
-    env.checkIdle()
-    recover(job)
-    console.log(t('recovered'))
-    return
-  }
   if (get(pending)) fail(t('pending'))
   if (!previous && cmd !== 'setup') fail(t('missing'))
-  if (cmd === 'stop') {
-    env.checkOwnership()
-    env.user('stop',unit)
-    return
-  }
   if (cmd === 'setup') {
     if (preflight(env,cfg,!!previous).length) fail(t('preflight'))
     if (previous && ['boot','dedicated','one-seat','host','adapter'].some(k=>previous.cfg[k] !== cfg[k])) {
@@ -262,6 +311,7 @@ function transaction(env, args, preflight = doctor, source = root) {
       fail(t('preserve',key))
     before[key] = value
   }
+  if (cmd === 'forget-host') return forgetHost(env, cfg)
   if (cmd === 'start') {
     env.checkOwnership()
     env.checkIdle()
@@ -270,6 +320,8 @@ function transaction(env, args, preflight = doctor, source = root) {
   }
   const hashes = Object.fromEntries(Object.entries(next).map(([key,data])=>[key,digest(data)]))
   if (previous && JSON.stringify(old) === JSON.stringify(hashes)) {
+    env.checkOwnership()
+    env.checkSystemFiles(cfg, previous.systemHashes)
     console.log(t('unchanged'))
     return
   }
@@ -286,6 +338,8 @@ function transaction(env, args, preflight = doctor, source = root) {
   if (previous) env.system('verify',cfg)
   env.checkIdle()
   const job = {before, cfg, hashes, previous, uninstall,
+    panelActive:!!(previous && cfg.dedicated && !uninstall &&
+      env.run('systemctl', ['is-active','--quiet','thinkboard-panel.service'], true) === ''),
     active:env.show('ActiveState') === 'active',enabled:env.show('UnitFileState') === 'enabled'}
   fs.mkdirSync(path.dirname(location(pending)),{recursive:true,mode:0o700})
   fs.writeFileSync(location(pending), JSON.stringify(job), {flag:'wx', mode:0o600,flush:true})
@@ -294,12 +348,14 @@ function transaction(env, args, preflight = doctor, source = root) {
     if (uninstall) env.system('remove',cfg)
     for (const key of Object.keys(before)) put(key, next[key] ?? null)
     if (!previous) env.system('install',cfg)
+    else if (!uninstall && cfg.dedicated) env.system('refresh-panel', cfg)
+    const systemHashes = uninstall ? null : env.checkSystemFiles(cfg, previous?.systemHashes)
     env.user('daemon-reload')
     if (!uninstall) {
       env.user('enable','--now',unit)
       if (env.mode() !== 's "normal"') fail(t('notNormal'))
     }
-    put(manifest,uninstall ? null : JSON.stringify({version:pkg.version,cfg,hashes}))
+    put(manifest,uninstall ? null : JSON.stringify({version:pkg.version,cfg,hashes,systemHashes}))
     put(pending,null)
   } catch (error) {
     try { recover(job) } catch (rollback) {
@@ -319,6 +375,11 @@ function transaction(env, args, preflight = doctor, source = root) {
     if (!job.previous) env.system('remove',job.cfg)
     for (const [key,value] of Object.entries(job.before)) put(key,value)
     if (job.uninstall) env.system('restore',job.cfg)
+    else if (job.previous && job.cfg.dedicated) {
+      // A failed upgrade can leave the panel inactive. Restore the prior running
+      // state explicitly in that case, leaving intentionally stopped panels alone.
+      env.system(job.panelActive ? 'restore-panel' : 'refresh-panel', job.cfg)
+    }
     env.user('daemon-reload')
     if (job.enabled) env.user('enable',unit)
     if (job.active) env.user('start',unit)
@@ -327,7 +388,7 @@ function transaction(env, args, preflight = doctor, source = root) {
   }
 }
 
-module.exports = {parse,hasConflict,transaction,environment,payload,unit,serviceFile,manifest,pending,base,digest}
+module.exports = {checkSystemFiles,parse,hasConflict,transaction,environment,payload,unit,serviceFile,manifest,pending,base,digest}
 if (require.main === module) {
   try {
     const args = parse(process.argv.slice(2))
