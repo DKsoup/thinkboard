@@ -1,8 +1,8 @@
 # ThinkBoard 进度
 
-## 1.0.0-rc.1 · 公开源码候选版
+## [v1.0.0-rc.1](https://github.com/DKsoup/thinkboard/releases/tag/v1.0.0-rc.1) · GitHub 预发布版
 
-项目定名 ThinkBoard，命令和 npm 包名均为 `thinkboard`。GitHub 仓库为 `DKsoup/thinkboard`，候选包仅供离线安装，未发布到 npm。旧安装需保留原配置，预检会阻止重复接管。
+项目定名 ThinkBoard，命令和 npm 包名均为 `thinkboard`。GitHub 仓库为 `DKsoup/thinkboard`，预发布标签指向通过 GitHub Actions 检查的提交 `54b9a29`。GitHub Releases 提供离线安装包和 SHA-256 校验文件，未发布到 npm。旧安装需保留原配置，预检会阻止重复接管。
 
 中文显示为 Beta，默认关闭。CLI、状态屏和桌面通知在所有系统上默认使用英文，状态屏不加载中文字体模块。仅当进程设置 THINKBOARD_ZH_BETA=1 时，才根据语言环境或 THINKBOARD_LANG 选择中文。两种语言的帮助、参数校验、安装预览、状态和恢复提示均提供测试。状态屏保持原来的宽屏和紧凑布局。中文 tty2 使用 Pango 和本机字体临时绘制，字体不可用时回退到英文。
 

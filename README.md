@@ -13,7 +13,7 @@ The X230 sends standard Bluetooth Low Energy HID reports over its built-in radio
 [Quick start](#quick-start) · [First pairing](#first-pairing) · [Controls](#controls) · [Dedicated mode](#dedicated-mode) · [Troubleshooting](#troubleshooting) · [Uninstall](#uninstall)
 
 > [!IMPORTANT]
-> ThinkBoard is a release candidate. It has not been published to npm. Build the package from this repository or download the GitHub Actions artifact. Try it on a spare X230 first. If an earlier service is installed, leave it in place and use only `thinkboard status` and `thinkboard doctor`. The CLI does not migrate existing installations.
+> [ThinkBoard v1.0.0-rc.1](https://github.com/DKsoup/thinkboard/releases/tag/v1.0.0-rc.1) is a GitHub pre-release. It has not been published to npm. Try it on a spare X230 first. If an earlier service is installed, leave it in place and use only `thinkboard status` and `thinkboard doctor`. The CLI does not migrate existing installations.
 
 ## Quick start
 
@@ -40,17 +40,17 @@ sudo pacman -S --needed git nodejs npm python python-gobject bluez bluez-utils
 
 ### 2. Install the CLI
 
-If you have `thinkboard-1.0.0-rc.1.tgz`, open its directory and skip the build. To build the package from source, run these commands.
+Download the [CLI package](https://github.com/DKsoup/thinkboard/releases/download/v1.0.0-rc.1/thinkboard-1.0.0-rc.1.tgz) and [SHA-256 checksum](https://github.com/DKsoup/thinkboard/releases/download/v1.0.0-rc.1/thinkboard-1.0.0-rc.1.tgz.sha256) to the same directory. Open that directory and skip the build step. To build the same version from source, run these commands instead.
 
 ```sh
-git clone https://github.com/DKsoup/thinkboard.git
+git clone --branch v1.0.0-rc.1 --depth 1 https://github.com/DKsoup/thinkboard.git
 cd thinkboard
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm run bundle
 cd dist
 ```
 
-You can also download `thinkboard-package` from a successful `dev` run in [GitHub Actions](https://github.com/DKsoup/thinkboard/actions/workflows/check.yml). Extract it and run `sha256sum -c thinkboard-1.0.0-rc.1.tgz.sha256` in the package directory.
+Run `sha256sum -c thinkboard-1.0.0-rc.1.tgz.sha256` in the package directory. Continue only if it prints `OK`.
 
 Run the following commands as your regular user. This installs the CLI from the local archive without starting or stopping the keyboard and mouse service.
 
