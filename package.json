@@ -1,0 +1,41 @@
+{
+  "name": "thinkboard",
+  "version": "1.0.0-rc.1",
+  "private": true,
+  "description": "Turn a ThinkPad X230 running Linux into a Bluetooth LE keyboard and TrackPoint mouse for your Mac.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DKsoup/thinkboard.git"
+  },
+  "homepage": "https://github.com/DKsoup/thinkboard#readme",
+  "bugs": {
+    "url": "https://github.com/DKsoup/thinkboard/issues"
+  },
+  "license": "SEE LICENSE IN LICENSE",
+  "bin": {
+    "thinkboard": "bin/thinkboard.cjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "bin/thinkboard.cjs",
+    "bin/messages.cjs",
+    "share/hogp-kbd.py",
+    "share/hogp-display.py",
+    "share/ui_text.py",
+    "share/vt_font.py",
+    "share/access.py",
+    "share/one-seat.conf",
+    "share/thinkboard.service.in",
+    "checksums.json"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.cjs",
+    "test:engine": "sh scripts/check-engine.sh",
+    "build": "node scripts/build.cjs",
+    "prepack": "npm run build",
+    "prepublishOnly": "node -e \"process.exit(1)\"",
+    "bundle": "npm run build && node scripts/pack.cjs"
+  }
+}
