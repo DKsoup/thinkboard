@@ -13,7 +13,7 @@ X230 通过内置蓝牙发送标准 BLE HID 报告。Mac 直接在系统蓝牙�
 [快速安装](#快速安装) · [首次配对](#首次配对) · [日常操作](#日常操作) · [专用模式](#专用模式) · [故障排查](#故障排查) · [卸载](#卸载)
 
 > [!IMPORTANT]
-> ThinkBoard 目前是候选版，尚未发布到 npm。请从本仓库构建安装包，或下载 GitHub Actions 生成的安装包。建议先在备用 X230 上试用。若已有旧版服务，请保留原配置，只运行 `thinkboard status` 和 `thinkboard doctor`。当前版本不自动迁移旧安装。
+> [ThinkBoard v1.0.0-rc.1](https://github.com/DKsoup/thinkboard/releases/tag/v1.0.0-rc.1) 是 GitHub 预发布版，尚未发布到 npm。建议先在备用 X230 上试用。若已有旧版服务，请保留原配置，只运行 `thinkboard status` 和 `thinkboard doctor`。当前版本不自动迁移旧安装。
 
 ## 快速安装
 
@@ -40,17 +40,17 @@ sudo pacman -S --needed git nodejs npm python python-gobject bluez bluez-utils
 
 ### 2. 安装命令行工具
 
-已有安装包时，直接进入 `thinkboard-1.0.0-rc.1.tgz` 所在目录。要从源码构建，请先执行以下命令。
+将[安装包](https://github.com/DKsoup/thinkboard/releases/download/v1.0.0-rc.1/thinkboard-1.0.0-rc.1.tgz)和 [SHA-256 校验文件](https://github.com/DKsoup/thinkboard/releases/download/v1.0.0-rc.1/thinkboard-1.0.0-rc.1.tgz.sha256) 下载到同一目录，进入该目录并跳过构建步骤。如果想从源码构建同一版本，请执行以下命令。
 
 ```sh
-git clone https://github.com/DKsoup/thinkboard.git
+git clone --branch v1.0.0-rc.1 --depth 1 https://github.com/DKsoup/thinkboard.git
 cd thinkboard
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm run bundle
 cd dist
 ```
 
-也可以在 [GitHub Actions](https://github.com/DKsoup/thinkboard/actions/workflows/check.yml) 中选择 `dev` 分支上通过检查的提交，下载并解压 `thinkboard-package`。在安装包目录下执行 `sha256sum -c thinkboard-1.0.0-rc.1.tgz.sha256` 核对文件。
+在安装包目录中执行 `sha256sum -c thinkboard-1.0.0-rc.1.tgz.sha256`，确认结果为 `OK` 后再安装。
 
 用普通账户安装。下面的 npm 命令从本地文件读取安装包，只安装命令行工具，不会启动键鼠服务。
 
