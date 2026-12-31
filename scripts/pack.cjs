@@ -13,10 +13,12 @@ fs.mkdirSync(out,{recursive:true})
 const npm = (...args) => exec(process.execPath,[process.env.npm_execpath, ...args,
   '--cache',path.join(tmp,'cache'),'--offline','--ignore-scripts','--no-audit','--no-fund'],{encoding:'utf8'})
 try {
-  const [info] = JSON.parse(npm('pack','--json','--pack-destination',out))
+  // npm versions differ in the shape of the pack report. Verify the actual
+  // archive in an empty directory so a stale dist file cannot pass the checks.
+  const filename = pkg.name + '-' + pkg.version + '.tgz'
+  npm('pack','--silent','--pack-destination',tmp)
   const expected = ['package.json','LICENSE','README.md','README.zh-CN.md',...pkg.files].sort()
-  assert.deepEqual(info.files.map(f=>f.path).sort(),expected)
-  const tar = path.join(out,info.filename)
+  const tar = path.join(tmp,filename)
   const listing = exec('tar',['-tzf',tar],{encoding:'utf8'}).trim().split('\n').sort()
   assert.deepEqual(listing,expected.map(f=>'package/'+f))
   npm('install','-g','--prefix',tmp,tar)
@@ -37,9 +39,11 @@ try {
   require(path.join(installed,'bin/thinkboard.cjs')).payload({adapter:'hci0'})
   npm('uninstall','-g','--prefix',tmp,pkg.name)
   assert.ok(!fs.existsSync(installed) && !fs.lstatSync(cli,{throwIfNoEntry:false}))
-  const sha = digest(fs.readFileSync(tar))
-  fs.writeFileSync(tar+'.sha256',sha+'  '+info.filename+'\n')
-  console.log('PASS',info.filename,info.entryCount,'files',info.size,'bytes',sha)
+  const archive = fs.readFileSync(tar)
+  const sha = digest(archive)
+  fs.writeFileSync(path.join(out,filename),archive)
+  fs.writeFileSync(path.join(out,filename+'.sha256'),sha+'  '+filename+'\n')
+  console.log('PASS',filename,listing.length,'files',archive.length,'bytes',sha)
 } finally {
   fs.rmSync(tmp,{recursive:true,force:true})
 }
