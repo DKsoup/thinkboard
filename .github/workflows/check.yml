@@ -1,0 +1,29 @@
+name: ThinkBoard checks
+on:
+  push:
+    branches: [dev, main, 'release/**']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    timeout-minutes: 15
+    steps:
+      - run: pacman -Syu --noconfirm --needed git nodejs npm python python-gobject dbus ncurses tar gzip
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: npm ci --offline --ignore-scripts --no-audit --no-fund
+      - run: npm run build
+      - run: npm test
+      - run: npm run test:engine
+      - run: npm run bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thinkboard-package
+          path: |
+            dist/thinkboard-*.tgz
+            dist/thinkboard-*.tgz.sha256
+          if-no-files-found: error

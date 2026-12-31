@@ -1,0 +1,13 @@
+{
+  "package.json": "dea85fa181b9d02f594ed93bb973bec12d8e2611f2bb3a4f0117ece1286fcf64",
+  "LICENSE": "388e71b9900a757a941a609d232c667d6cbce524796205953c4c568c0316250b",
+  "bin/thinkboard.cjs": "e7f8c5779895ee3732438ac299873220470c5535d7ddd187f1a86cf7cff90077",
+  "bin/messages.cjs": "b93347e8de0374f9455266a7afd2fcbcebdd9dddd6c5870555682555b72df022",
+  "share/hogp-kbd.py": "d973146c54a880f9d0a9f1855e1817a3aa4ab4b07624ff64eeeebcadf1f9ed97",
+  "share/hogp-display.py": "aa9f14cf6c69b7dc0842d59e219d72fc53f1b5c5a6154157bb21f83030182d61",
+  "share/ui_text.py": "3ffbaccf3668c737d59421a6cefa46ebdcb8b6f12042d7518af12cc57f79a027",
+  "share/vt_font.py": "af3909292b97668689cec5eb25e642e71479720b4eb9ae2dabf8ab28b19b3e50",
+  "share/access.py": "19b57dfe4a7bb0b7072286f6fed8acd524c712169b5a6eeea88cc3db94b57743",
+  "share/one-seat.conf": "90fedae7d36c0eac5e0e8809f1a0c2368da768004c332347a514f84f9d1af6cc",
+  "share/thinkboard.service.in": "587626f70e5c0f9c6790eb5162b2cfc4be18293657af4ad039003ed1e3062708"
+}

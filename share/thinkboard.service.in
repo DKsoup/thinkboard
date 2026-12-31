@@ -1,0 +1,18 @@
+[Unit]
+Description=ThinkBoard Bluetooth keyboard and TrackPoint for ThinkPad X230
+StartLimitIntervalSec=120
+StartLimitBurst=6
+
+[Service]
+Type=dbus
+BusName=org.x230.Hogp
+ExecStart=/usr/bin/python3 -I -B "%h/.local/share/thinkboard/share/hogp-kbd.py" --mode-key --start-mode normal --keyboard --mouse --adapter @ADAPTER@ @PROFILE@
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=25
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
