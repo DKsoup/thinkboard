@@ -10,3 +10,4 @@ done
 timeout 45s dbus-run-session -- python3 -B tests/test_display.py share/hogp-display.py --zh
 timeout 45s dbus-run-session -- python3 -I -B tests/test_ui.py
 python3 -B tests/test_access.py
+python3 -I -B tests/test_mac_hid.py

@@ -37,13 +37,20 @@ def run(program, *args, check=True):
                           timeout=35, check=check, stdin=subprocess.DEVNULL).returncode
 
 
-def hardware():
+def hardware(allow_missing=False):
     for alias, name in INPUTS.items():
-        path = (Path("/dev/input/by-path") / alias).resolve(strict=True)
-        if not re.fullmatch(r"/dev/input/event[0-9]+", str(path)) or not stat.S_ISCHR(path.stat().st_mode):
-            raise ValueError(message("Unexpected input device.", "输入设备与预期不符。"))
-        if (Path("/sys/class/input") / path.name / "device/name").read_text().strip() != name:
-            raise ValueError(message("Input device name does not match.", "输入设备名称不匹配。"))
+        try:
+            path = (Path("/dev/input/by-path") / alias).resolve(strict=True)
+            if not re.fullmatch(r"/dev/input/event[0-9]+", str(path)) or not stat.S_ISCHR(path.stat().st_mode):
+                raise ValueError(message("Unexpected input device.", "输入设备与预期不符。"))
+            if (Path("/sys/class/input") / path.name / "device/name").read_text().strip() != name:
+                raise ValueError(message("Input device name does not match.", "输入设备名称不匹配。"))
+        except FileNotFoundError:
+            if not allow_missing:
+                raise
+            print(message("Input unavailable. Check permissions when it reconnects.",
+                          "输入节点暂时不可用，重连后请检查权限。"), file=sys.stderr)
+            path = None  # Retain the index of every owner in the ledger.
         yield path
 
 
@@ -52,6 +59,13 @@ def mask():
 
 
 def templates(info):
+    # RC.1 has no schema field. Keep its generator for checking existing installs.
+    if info.get("schema", 1) != 1:
+        raise ValueError(message("Unknown system template version.", "未知系统模板版本。"))
+    return templates_v1(info)
+
+
+def templates_v1(info):
     uid = info["uid"]
     rules = []
     for alias, name in INPUTS.items():
@@ -121,32 +135,112 @@ def verify(info, strict=False):
             raise ValueError(message(f"Keeping the manually edited file {path}", f"保留手动修改的文件 {path}"))
 
 
+def checkpoint(info, phase):
+    info["phase"] = phase
+    save(info)
+
+
 def remove(info):
-    verify(info)
-    nodes = list(hardware())
+    # Check the whole set before touching a unit. An interrupted install may
+    # never have created all the files. A normal removal requires all of them.
+    verify(info, strict=info.get("phase", "ready") == "ready")
     files = templates(info)
+    checkpoint(info, "disabling")
     for unit in (PANEL, KEYS):
         if unit in files and unit.exists():
             run("systemctl", "disable", "--now", unit.name)
     for path in files:
-        path.unlink(missing_ok=True)
+        if path.exists():
+            info.setdefault("deleting", []).append(path.name)
+            checkpoint(info, "deleting")
+            path.unlink()
+    checkpoint(info, "reloading")
     run("systemctl", "daemon-reload")
     run("udevadm", "control", "--reload")
-    for path, owner in zip(nodes, info["owners"]):
-        if path.stat().st_uid == info["uid"]:
-            os.chown(path, owner, -1)
+    checkpoint(info, "owners")
+    for path, owner in zip(hardware(allow_missing=True), info["owners"], strict=True):
+        if path is None:
+            continue
+        try:
+            if path.stat().st_uid == info["uid"]:
+                os.chown(path, owner, -1)
+        except FileNotFoundError:
+            continue
     if "brightness" in info and BRIGHT.exists() and BRIGHT.stat().st_uid == info["uid"]:
         os.chown(BRIGHT, info["brightness"], -1)
     if "mask" in info and HOTKEY.exists() and mask() in (info.get("applied"), info["mask"] | 0x18004):
         HOTKEY.write_text(hex(info["mask"]) + "\n")
+    checkpoint(info, "linger")
     if info["linger"]:
         run("loginctl", "disable-linger", str(info["uid"]))
     (LEDGER / "state.json").unlink()
 
 
+def activate(info):
+    uid = info["uid"]
+    run("udevadm", "control", "--reload")
+    for path, owner in zip(hardware(), info["owners"], strict=True):
+        if path.stat().st_uid not in (owner, uid):
+            raise ValueError(message("Input ownership changed.", "输入设备所有者已更改。"))
+        os.chown(path, uid, -1)
+    if info["linger"]:
+        run("loginctl", "enable-linger", str(uid))
+    if info["dedicated"]:
+        if "brightness" in info:
+            os.chown(BRIGHT, uid, -1)
+        run("systemctl", "daemon-reload")
+        run("systemctl", "enable", "--now", KEYS.name)
+        info["applied"] = mask()
+        save(info)
+        run("systemctl", "enable", "--now", PANEL.name)
+    info.pop("deleting", None)
+    checkpoint(info, "ready")
+
+
+def write_managed(path, contents):
+    # Publish complete files only. Never replace an unexpected destination.
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+        try:
+            stream.write(contents)
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o755 if path == HOOK else 0o644)
+            os.fsync(stream.fileno())
+            os.link(stream.name, path)
+        finally:
+            os.unlink(stream.name)
+
+
+def restore(info):
+    if info.get("phase", "ready") == "ready":
+        verify(info, strict=True)
+        return
+    verify(info)
+    missing = [(path, body) for path, body in templates(info).items() if not path.exists()]
+    if any(path.name not in info.get("deleting", []) for path, _ in missing):
+        raise ValueError(message("Unexpected missing system file.", "系统文件意外缺失。"))
+    checkpoint(info, "restoring")
+    for path, body in missing:
+        write_managed(path, body)
+    activate(info)
+
+
+def managed_action(info, action):
+    if action == "remove":
+        remove(info)
+    elif action == "restore":
+        restore(info)
+    else:
+        if info.get("phase", "ready") != "ready":
+            raise ValueError(message("Run thinkboard recover first.", "请先运行 thinkboard recover。"))
+        verify(info, strict=True)
+        if action in ("refresh-panel", "restore-panel") and info["dedicated"]:
+            operation = "restart" if action == "restore-panel" else "try-restart"
+            run("systemctl", operation, PANEL.name)
+
+
 def install(uid, user, flags, token):
     dedicated = "dedicated" in flags
-    info = dict(uid=uid, token=token, home=user.pw_dir, dedicated=dedicated,
+    info = dict(schema=1, uid=uid, token=token, home=user.pw_dir, dedicated=dedicated,
                 owners=[p.stat().st_uid for p in hardware()],
                 linger="boot" in flags and not (Path("/var/lib/systemd/linger") / user.pw_name).exists())
     if any(owner not in (0, uid) for owner in info["owners"]):
@@ -165,25 +259,11 @@ def install(uid, user, flags, token):
     for path in files:
         if os.path.lexists(path):
             raise ValueError(message(f"Existing file would be overwritten at {path}", f"已存在同名文件，停止操作 {path}"))
-    save(info)
+    checkpoint(info, "installing")
     try:
         for path, contents in files.items():
-            with path.open("x") as stream:
-                stream.write(contents)
-            path.chmod(0o755 if path == HOOK else 0o644)
-        run("udevadm", "control", "--reload")
-        for path in hardware():
-            os.chown(path, uid, -1)
-        if info["linger"]:
-            run("loginctl", "enable-linger", str(uid))
-        if dedicated:
-            if "brightness" in info:
-                os.chown(BRIGHT, uid, -1)
-            run("systemctl", "daemon-reload")
-            run("systemctl", "enable", "--now", KEYS.name)
-            info["applied"] = mask()
-            save(info)
-            run("systemctl", "enable", "--now", PANEL.name)
+            write_managed(path, contents)
+        activate(info)
     except BaseException:
         remove(info)
         raise
@@ -207,11 +287,10 @@ def main():
         install(uid, user, args, token)
     elif state.exists():
         info = json.loads(state.read_text())
-        if info["uid"] != uid or info["token"] != token or action not in ("remove", "verify", "restore"):
+        if info["uid"] != uid or info["token"] != token or action not in (
+                "remove", "verify", "restore", "refresh-panel", "restore-panel"):
             raise ValueError(message("A different installation manages this system.", "系统由另一份安装管理。"))
-        verify(info, strict=action in ("verify", "restore"))
-        if action == "remove":
-            remove(info)
+        managed_action(info, action)
     elif action != "remove":
         raise ValueError(message("System installation record is missing.", "缺少系统安装记录。"))
 

@@ -5,8 +5,9 @@ import os
 from pathlib import Path
 import struct
 import time
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SHARE = Path(__file__).resolve().parents[1] / "share"
 
@@ -134,6 +135,84 @@ class Screen(unittest.TestCase):
         surface.dress(canvas, now)
         self.assertEqual([a for a, _ in canvas.cells[0]][:4], ["测", "", "试", ""])
 
+    def test_idle_adapter_refresh(self):
+        bus = Mock()
+        reply = bus.call_sync.return_value
+        reply.unpack.return_value = ({},)
+        status = panel.Status(bus)
+        for tick in range(50):
+            status.refresh(2000 + tick / 5)
+        self.assertEqual(bus.call_sync.call_count, 5)
+        self.assertEqual(status.bluetooth, "off")
+        status.adapter = "/org/bluez/hci1"
+        reply.unpack.return_value = ({
+            "/org/bluez/hci0": {panel.ADAPTER_IFACE: {"Powered": True}},
+            "/org/bluez/hci0/dev_a": {panel.DEV_IFACE: {"Connected": True}},
+            "/org/bluez/hci1": {panel.ADAPTER_IFACE: {"Powered": False, "Discoverable": True}},
+            "/org/bluez/hci1/dev_b": {panel.DEV_IFACE: {"Alias": "selected"}},
+        },)
+        status.bluetooth_changed()
+        status.refresh(2009.9)
+        self.assertEqual(status.bluetooth, "off")
+        self.assertFalse(status.discoverable)
+        self.assertEqual([d["alias"] for d in status.hosts()], ["selected"])
+        reply.unpack.return_value[0][status.adapter][panel.ADAPTER_IFACE]["Powered"] = True
+        status.refresh(2012)
+        self.assertEqual(status.bluetooth, "on")
+        self.assertTrue(status.discoverable)
+        bus.call_sync.side_effect = panel.GLib.Error("offline")
+        status.refresh(2015)
+        status.refresh(2015.1)
+        self.assertEqual(bus.call_sync.call_count, 8)
+        self.assertFalse(status.dirty)
+        self.assertEqual(status.bluetooth, "off")
+
+    def test_font_permission_and_missing_glyph(self):
+        with patch.object(vt.fcntl, "ioctl", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                vt.PanelFont(-1)
+        original = (16, 32, 256, bytes(16384))
+        with patch.object(vt, "_font", return_value=original) as op, \
+                patch.object(vt, "_slots", return_value=[250, 251]), \
+                patch.object(vt, "_rasterize", side_effect=ValueError("no font")):
+            font = vt.PanelFont(-1)
+            with self.assertRaises(ValueError):
+                font.prepare([[("测", 0), ("", 0)]])
+            font.restore()
+            self.assertEqual(op.call_count, 1)
+
+    def test_panel_restart_restores_keyboard_and_palette(self):
+        mode = 3
+        original = palette = bytes(range(48))
+
+        def ioctl(fd, request, value, *args):
+            nonlocal mode, palette
+            self.assertEqual(fd, -1)
+            if request == panel.KDGKBMODE:
+                value[:] = mode.to_bytes(4, "little")
+            elif request == panel.KDSKBMODE:
+                mode = value
+            elif request == panel.GIO_CMAP:
+                value[:] = palette
+            elif request == panel.PIO_CMAP:
+                palette = bytes(value)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(panel.fcntl, "ioctl", ioctl):
+            path = Path(tmp) / "test.json"
+            first = panel.Console(-1, 1)
+            first.snapshot = panel.ConsoleState(path)
+            first.palette(panel.PALETTE)
+            first.keyboard(True)
+            self.assertNotEqual(palette, original)
+            self.assertEqual(mode, panel.K_OFF)
+            again = panel.Console(-1, 1)
+            again.snapshot = panel.ConsoleState(path)
+            again.snapshot.resume(again)
+            self.assertEqual(mode, 3)
+            again.palette(panel.PALETTE)
+            again.palette(None)
+            self.assertEqual(palette, original)
+
     def test_vt_font(self):
         # Simulate the 256-slot ter-132b font via byte buffers only.
         original = bytes(range(256)) * 64
@@ -174,6 +253,19 @@ class Screen(unittest.TestCase):
                 self.assertEqual(data[250*64:], original[250*64:])
             font.restore()
             self.assertEqual(data, original)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "state.json"
+                crashed = vt.PanelFont(-1, panel.ConsoleState(path))
+                crashed.prepare(canvas.cells)
+                self.assertNotEqual(data, original)
+                vt.recover_font(-1, panel.ConsoleState(path))
+                self.assertEqual(data, original)
+                crashed = vt.PanelFont(-1, panel.ConsoleState(path))
+                crashed.prepare(canvas.cells)
+                data = bytes(len(data))
+                vt.recover_font(-1, panel.ConsoleState(path))
+                self.assertEqual(data, bytes(len(data)))
+                data = original
             font.prepare(canvas.cells)
             data = bytes(len(data))
             font.restore()

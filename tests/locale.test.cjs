@@ -60,6 +60,7 @@ for (const lang of ['en','zh']) {
     assert.match(help,/^ThinkBoard  /)
     assert.ok(help.includes('thinkboard <'))
     assert.match(help,zh ? /查看安装版本/ : /Show installation/)
+    assert.match(help, zh ? /忘记自动记录的主机/ : /Forget the automatic receiver/)
     assert.equal(run([]),help)
     assert.equal(run(['--version']).trim(),require('../package.json').version)
     for (const [args, enText, zhText] of [

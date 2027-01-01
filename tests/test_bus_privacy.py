@@ -67,7 +67,21 @@ try:
     ask(observer,m.BASE,manager,"GetManagedObjects",True)
     assert [bytes(r) for r in seen["bluez"]] == [bytes(8),bytes([0,0,4,0,0,0,0,0]),bytes(8)]
     assert not seen["observer"]
-    print("PASS private bus: authorized delivery only, foreign methods rejected")
+    received = []
+    for name, conn in (("panel", bluez), ("other", observer)):
+        conn.signal_subscribe(app.get_unique_name(), m.HOGP_IFACE, "Stir", m.HOGP_PATH,
+                              None, Gio.DBusSignalFlags.NONE,
+                              lambda *args, name=name: received.append(name))
+    kbd.session = app
+    kbd.mode_exporter = object()
+    kbd.panel_owner = bluez.get_unique_name()
+    kbd.leave_gui = kbd.panel_ready = True
+    kbd.stir_taps = 1
+    kbd.flush_stir()
+    ask(bluez, m.BASE, manager, "GetManagedObjects")
+    ask(observer, m.BASE, manager, "GetManagedObjects", True)
+    assert received == ["panel"]
+    print("PASS private bus: authorized reports, directed panel updates, foreign methods rejected")
 finally:
     kbd.exporter.forget_everything()
     for conn in (app,bluez,observer):
