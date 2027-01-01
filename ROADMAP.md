@@ -1,8 +1,8 @@
 # ThinkBoard 进度
 
-## v1.0.0-rc.2 · 本地候选版
+## [v1.0.0-rc.2](https://github.com/DKsoup/thinkboard/releases/tag/v1.0.0-rc.2) · GitHub 预发布版
 
-基于 dev 的 716bd2a 在 bugfix/rc2 准备。GitHub 预发布仍为 RC.1。未推送新标签，未发布到 npm。继续保持 private 和发布拦截，合并前走 PR。
+[PR #3](https://github.com/DKsoup/thinkboard/pull/3) 已合入 dev。发布分支 `release/1.0.0-rc.2` 和标签指向 `f89ee4d`，已通过 [GitHub Actions](https://github.com/DKsoup/thinkboard/actions/runs/53137690488)。安装包及其 SHA-256 文件已上传并回下载校验。npm 仍保留 private 和发布拦截，未发布到 npm。
 
 - 单路退订或连接失效时，清空键鼠、修饰键、滚动量及延时报告。键鼠输入保持各 8 字节，LED 输出修正为 8 位。电池特征读取内置电池，无法读取时报告不可用。
 - 专用模式等待接收端和前台状态屏就绪。切屏失败、状态屏消失、注销被拒绝时回到本机。保留显式专用模式的注销行为。音频恢复失败保留快照，恢复时匹配原输出。普通模式保持默认。

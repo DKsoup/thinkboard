@@ -13,7 +13,7 @@ The X230 sends standard Bluetooth Low Energy HID reports over its built-in radio
 [Quick start](#quick-start) · [First pairing](#first-pairing) · [Controls](#controls) · [Dedicated mode](#dedicated-mode) · [Troubleshooting](#troubleshooting) · [Uninstall](#uninstall)
 
 > [!IMPORTANT]
-> **v1.0.0-rc.2** is a local release candidate. It has not been published to GitHub Releases or npm. [RC.1 on GitHub](https://github.com/DKsoup/thinkboard/releases/tag/v1.0.0-rc.1) is the previous build. Test on a spare X230 first. For a CLI-managed RC.1 installation, see [Update](#update). If you have a legacy service, leave it in place and use only `thinkboard status` and `thinkboard doctor`.
+> [ThinkBoard v1.0.0-rc.2](https://github.com/DKsoup/thinkboard/releases/tag/v1.0.0-rc.2) is a GitHub pre-release. It has not been published to npm. Test on a spare X230 first. For a CLI-managed RC.1 installation, see [Update](#update). If you have a legacy service, leave it in place and use only `thinkboard status` and `thinkboard doctor`.
 
 ## Quick start
 
@@ -40,9 +40,11 @@ sudo pacman -S --needed git nodejs npm python python-gobject bluez bluez-utils
 
 ### 2. Install the CLI
 
-Place the supplied `thinkboard-1.0.0-rc.2.tgz` and `thinkboard-1.0.0-rc.2.tgz.sha256` together. Open that directory and skip the build step. If you have the source ZIP, extract it and run the following commands from the directory containing `package.json`.
+Download the [offline CLI package](https://github.com/DKsoup/thinkboard/releases/download/v1.0.0-rc.2/thinkboard-1.0.0-rc.2.tgz) and [SHA-256 checksum](https://github.com/DKsoup/thinkboard/releases/download/v1.0.0-rc.2/thinkboard-1.0.0-rc.2.tgz.sha256) to the same directory. Open that directory and skip the build step. To build the same version from source, run the following commands.
 
 ```sh
+git clone --branch v1.0.0-rc.2 --depth 1 https://github.com/DKsoup/thinkboard.git
+cd thinkboard
 npm ci --offline --ignore-scripts --no-audit --no-fund
 npm run bundle
 cd dist
